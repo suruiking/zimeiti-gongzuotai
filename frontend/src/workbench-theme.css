@@ -1,0 +1,237 @@
+/* Shared glass surfaces and controls. Content layouts remain in each page stylesheet. */
+main.shell {
+  width: min(1540px, calc(100% - clamp(28px, 4vw, 58px)));
+  padding-top: 26px;
+}
+
+main.shell :is(.page-heading, .directory-heading, .publish-header, .lead-heading) h1 {
+  color: var(--ink);
+  font-size: clamp(25px, 2.6vw, 34px);
+  font-weight: 720;
+  letter-spacing: -.045em;
+}
+
+.shell :is(.publish-panel, .directory-panel, .accounts-directory, .lead-register, .support-panel, .panel) {
+  border-color: var(--glass-edge);
+  border-radius: var(--glass-radius);
+  background: var(--glass-surface);
+  box-shadow: var(--glass-shadow);
+}
+
+.shell :is(.publish-record-toolbar, .accounts-toolbar, .directory-toolbar, .lead-stages, .support-model, .ragflow-settings) {
+  background: var(--glass-tint);
+}
+
+.shell :is(.publish-record-toolbar, .accounts-toolbar, .directory-toolbar, .support-model):first-child {
+  border-start-start-radius: calc(var(--glass-radius) - 1px);
+  border-start-end-radius: calc(var(--glass-radius) - 1px);
+}
+
+.shell :is(.publish-table, .directory-scroll > table, .accounts-table, .lead-table table, .support table, .review-table) {
+  background: #fbfdff;
+}
+
+.shell :is(.publish-table, .directory-scroll, .accounts-table, .lead-table, .support, .review-table) thead th {
+  background: #edf3fc;
+  color: #425979;
+}
+
+.shell :is(.publish-table, .directory-scroll, .accounts-table, .lead-table, .support, .review-table) tbody tr:hover {
+  background-color: #edf4ff;
+}
+
+.shell :is(.publish-table-wrap, .directory-scroll, .accounts-table-wrap) {
+  border-end-start-radius: calc(var(--glass-radius) - 1px);
+  border-end-end-radius: calc(var(--glass-radius) - 1px);
+}
+
+.shell :is(.publish-tabs, .support-tabs, .lead-stages) {
+  gap: 5px;
+}
+
+.shell :is(.publish-tabs, .support-tabs, .lead-stages) button {
+  padding: 7px 11px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  color: var(--muted);
+}
+
+.shell :is(.publish-tabs, .support-tabs, .lead-stages) button:hover {
+  color: var(--accent);
+  background: #ffffffa8;
+}
+
+.shell :is(.publish-tabs, .support-tabs, .lead-stages) button[aria-pressed="true"] {
+  border-color: #fff;
+  color: #204b9b;
+  background: var(--glass-active);
+  box-shadow: 0 2px 6px #4266a51b;
+}
+
+.shell :is(.publish-records, .lead-register) {
+  --list-panel: #fbfcfe;
+  --list-header: #f1f4f8;
+  --list-row: #f8fbff;
+  --list-hover: #f5f7fa;
+  --list-line: #e0e6ee;
+  background: var(--list-panel);
+}
+
+.shell :is(.publish-record-toolbar, .publish-record-filters, .lead-stages, .lead-controls) {
+  background: var(--list-panel);
+  border-bottom-color: var(--list-line);
+}
+
+.shell :is(.publish-records .publish-table, .lead-table table) { background: var(--list-row); }
+.shell :is(.publish-records, .lead-register) thead th {
+  background: var(--list-header);
+  border-color: var(--list-line);
+}
+.shell :is(.publish-records .publish-record-row, .lead-register tbody tr):is(:hover, .expanded, .row-active) {
+  background: var(--list-hover);
+}
+.shell :is(.publish-records, .lead-register) tbody :is(th, td) { border-bottom-color: var(--list-line); }
+.shell .publish-records .publish-detail-row td { background: var(--list-hover); }
+.shell :is(.publish-record-toolbar .publish-tabs, .lead-stages) button[aria-pressed="true"] {
+  background: #e8eef6;
+  border-color: #dbe3ee;
+  box-shadow: none;
+}
+
+.shell .support-toolbar {
+  padding: 6px 8px;
+  border: 1px solid var(--glass-edge);
+  border-radius: 14px;
+  background: var(--glass-surface);
+  box-shadow: 0 5px 16px #4064a01a;
+}
+
+.shell .support-tools { margin-bottom: 0; }
+.shell .support-tabs { flex-wrap: wrap; align-items: center; }
+
+.shell :is(.primary, .secondary, .publish-button, .directory-button, .lead-button, .support-primary, .accounts-refresh, .accounts-add-menu summary) {
+  border-radius: 10px;
+}
+
+.shell :is(.primary, .publish-button.is-primary, .directory-button.strong, .lead-button-blue, .support-primary, .accounts-add-menu summary) {
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 2px 6px #2457b426;
+}
+
+.shell :is(.primary, .publish-button.is-primary, .directory-button.strong, .lead-button-blue, .support-primary, .accounts-add-menu summary):hover {
+  background: #1b4696;
+}
+
+.shell :is(.field input:not([type="checkbox"], [type="radio"]), .field textarea, .field select,
+  .directory-toolbar select, .accounts-platform-filter, .accounts-search, .publish-record-filters input,
+  .publish-record-filters select, .publish-topics, .lead-search, .lead-filters select) {
+  min-width: 0;
+  border-color: #cad8ed;
+  border-radius: 10px;
+  background-color: #fff;
+}
+
+.shell .publish-drop {
+  border-color: #b0c4e4;
+  border-radius: 14px;
+  background: var(--glass-tint);
+}
+
+.shell .publish-drop:is(:hover, .dragging) { border-color: var(--accent); background: #e7f0ff; }
+.shell .publish-upload-mark { background: var(--glass-active); border: 1px solid #fff; }
+.shell :is(.publish-platform-option, .publish-check-row, .publish-batch-task, .metrics-current, .search-group) {
+  border-radius: 12px;
+}
+.shell .publish-platform-option:has(:checked) { background: var(--glass-active); }
+.shell :is(.search-group-heading, .search-account-heading) { background: var(--glass-tint); }
+
+.work-title > div > div, .shell .support .compact-primary strong { font-size: 14px; font-weight: 700; }
+.work-title .publish-thumbnail { flex-basis: 72px; height: 48px; border-radius: 8px; }
+.shell :is(.account-login-state, .support-status) { font-weight: 600; }
+.shell .account-login-state {
+  padding: 4px 8px; border-radius: 6px; background: #eef2f7; color: #526581;
+}
+.shell .account-login-state[data-state="logged_in"] { background: #eaf5ef; color: #216346; }
+.shell .account-login-state[data-state="needs_login"] { background: #fff2dc; color: #78480e; }
+.shell .account-login-state[data-state="wrong_account"] { background: #fbe9e5; color: #923e32; }
+.shell .account-login-state[data-state="wrong_account"] i { background: #b64c3c; }
+.shell .ragflow-settings { display: grid; gap: 12px; }
+.shell :is(.ragflow-heading, .ragflow-selection) { margin: 0; }
+.shell .ragflow-selection { padding-top: 12px; border-top: 1px solid var(--line); }
+.shell .ai-panel { max-width: 680px; }
+.shell .ai-panel .provider-heading { align-items: flex-start; gap: 10px; margin-bottom: 16px; }
+.shell .ai-panel .provider-heading h2 { font-size: 19px; }
+
+@media (max-width: 900px) {
+  .shell :is(.directory-scroll, .lead-table, .accounts-table-wrap, .support-table-wrap):has(.compact-table) {
+    position: relative;
+  }
+  .shell .compact-table, .shell .compact-table tbody { display: block; min-width: 0; }
+  .shell .support .compact-table { min-width: 0; }
+  .shell .compact-table thead {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+  }
+  .shell .compact-table tbody tr {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px; padding: 15px;
+    border-bottom: 1px solid #e0e6ee;
+  }
+  .shell .compact-table tbody tr > :is(td, th) {
+    width: auto; min-width: 0; max-width: none; height: auto;
+    padding: 0; border: 0; text-align: start;
+    white-space: normal; overflow-wrap: anywhere;
+  }
+  .shell .compact-table :is(.compact-primary, .compact-actions, .inquiry-group th) { grid-column: 1 / -1; }
+  .shell .compact-table [data-label]::before {
+    display: block; margin-bottom: 3px; content: attr(data-label);
+    color: var(--muted); font-size: 11px; font-weight: 500;
+  }
+  .shell .compact-table .compact-actions {
+    padding-top: 3px; border-top: 1px solid #e0e6ee;
+  }
+  .compact-actions .lead-row-actions {
+    flex-wrap: wrap; justify-content: flex-start;
+  }
+  .compact-actions .account-row-actions { justify-content: start; }
+  .compact-actions :is(button, a) {
+    display: inline-flex; align-items: center; min-height: 44px;
+  }
+  .shell .work-table tbody tr { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .shell .work-table tbody tr > .compact-metric {
+    padding: 7px 5px; border-radius: 7px; background: #f0f4fa;
+    text-align: center; font-size: 15px;
+  }
+  .shell .compact-table .inquiry-group { background: #edf3fc; padding-block: 8px; }
+  .shell .compact-table .inquiry-group th { background: transparent; }
+  .shell .ragflow-form { align-items: stretch; }
+  .shell .ragflow-form .field { flex: 1 1 min(100%, 230px); min-width: 0; }
+}
+
+.shell dialog:not(.customer-sidebar, .lead-drawer) {
+  border-color: var(--glass-edge);
+  border-radius: var(--glass-radius);
+  background: linear-gradient(145deg, #fff, #f2f6ff);
+  box-shadow: 0 16px 50px #203b7040;
+  max-height: calc(100dvh - 28px);
+}
+
+.shell dialog::backdrop { background: #172e566b; }
+.shell .lead-drawer {
+  inset: 12px 12px 12px auto;
+  width: min(470px, calc(100% - 24px));
+  height: calc(100dvh - 24px);
+  border: 1px solid var(--glass-edge);
+  border-radius: 18px;
+  background: linear-gradient(145deg, #fbfdff, #eef3ff);
+  box-shadow: 0 16px 50px #203b7050;
+}
+
+@media (max-width: 760px) {
+  body { background-attachment: scroll; }
+  main.shell { padding-top: 20px; }
+  .shell .accounts-toolbar { flex-wrap: wrap; }
+  .shell .accounts-search { width: min(270px, 100%); flex: 1 1 175px; }
+  .shell .support-toolbar { flex-wrap: wrap; }
+}
