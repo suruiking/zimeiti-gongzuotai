@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, select, inspect, text, update
+from sqlalchemy import delete, func, select, inspect, text, update
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from .ego_accounts import open_ego_account
@@ -13,6 +13,7 @@ from .services import (PENDING_SYNC_STATUSES, PLATFORMS, Base, DeletedBatch, Pla
                        Task, engine, platform_sync_status)
 
 router = APIRouter(prefix="/api/accounts")
+ACCOUNT_ID_CONFLICT = "同一平台账号 ID 已登记在另一条账号记录中，请在账号管理检查重复账号。"
 
 
 class PlatformAccount(Base):
@@ -62,18 +63,34 @@ def initialize_accounts():
         db.commit()
 
 
-def account_info(account: PlatformAccount) -> dict:
+def duplicate_account_identities(db: Session):
+    return set(db.execute(select(PlatformAccount.platform, PlatformAccount.external_id)
+                          .where(PlatformAccount.external_id != "")
+                          .group_by(PlatformAccount.platform, PlatformAccount.external_id)
+                          .having(func.count() > 1)).tuples())
+
+
+def account_identity_taken(db: Session, account: PlatformAccount, external_id: str):
+    return bool(external_id and db.scalar(select(PlatformAccount.id).where(
+        PlatformAccount.platform == account.platform, PlatformAccount.external_id == external_id,
+        PlatformAccount.id != account.id).limit(1)))
+
+
+def account_info(account: PlatformAccount, identity_conflict: bool = False) -> dict:
     return {
         "id": account.id, "platform": account.platform, "label": account.label,
         "external_id": account.external_id, "id_source": account.id_source,
         "nickname": account.nickname, "avatar_url": account.avatar_url,
+        "identity_conflict": identity_conflict,
     }
 
 
 @router.get("")
 def list_accounts():
     with Session(engine) as db:
-        return [account_info(account) for account in db.scalars(select(PlatformAccount))]
+        conflicts = duplicate_account_identities(db)
+        return [account_info(account, (account.platform, account.external_id) in conflicts)
+                for account in db.scalars(select(PlatformAccount))]
 
 
 @router.post("", status_code=201)
@@ -124,11 +141,14 @@ def remove_account(account_id: str, x_zolytech_account: Literal["1"] = Header())
 @router.patch("/{account_id}/identity")
 def set_account_identity(account_id: str, body: AccountIdentity):
     with Session(engine) as db:
+        lock_publish_accounts(db, [account_id])
         account = db.get(PlatformAccount, account_id)
         if account is None:
             raise HTTPException(404, "找不到这个账号")
         if body.source == "observed" and account.external_id not in {"", body.external_id}:
             raise HTTPException(409, "当前登录的账号 ID 与登记的 ID 不一致")
+        if account_identity_taken(db, account, body.external_id):
+            raise HTTPException(409, ACCOUNT_ID_CONFLICT)
         if account.external_id != body.external_id:
             account.nickname = ""
             account.avatar_url = ""

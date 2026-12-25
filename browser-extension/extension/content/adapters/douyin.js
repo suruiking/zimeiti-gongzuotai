@@ -25,7 +25,7 @@
     }
     await utils.waitForField(titlePlaceholders, 300000, { visibleOnly: Boolean(task.workbenchAttempt) });
 
-    await bridge.updateStatus({ status: "filling", message: "抖音：正在填充标题和描述", active: true });
+    await bridge.updateStatus({ status: "filling", message: "抖音：正在填充标题和描述", active: true, enterEditor: true });
     const requestedTopics = task.workbenchAttempt ? task.tags ?? [] : [];
     const description = requestedTopics.length ? task.description : utils.descriptionWithTags(task.description, task.tags);
     const editor = await utils.waitFor(() => findDescriptionField(utils), {
@@ -42,77 +42,97 @@
     if (task.secondaryCover) coverSlots.push({ key: "secondaryCover", landscape: task.coverOrientation !== "landscape" });
     const dual = coverSlots.length === 2;
     if (dual && !coverSlots[0].landscape) coverSlots.reverse();
-    const saved = [];
-    for (const { key, landscape } of coverSlots) {
-      const label = landscape ? "横封面" : "竖封面";
-      const shape = landscape ? /横(?:版)?封面\s*4\s*[:：]\s*3/ : /竖(?:版)?封面\s*3\s*[:：]\s*4/;
-      const opposite = landscape ? /竖(?:版)?封面\s*3\s*[:：]\s*4/ : /横(?:版)?封面\s*4\s*[:：]\s*3/;
-      try {
-        await bridge.updateStatus({ status: "filling", message: `抖音：正在设置${label}`, active: true });
-        const cover = await bridge.getFile(key);
-        let beforeSignature;
-        if (dual && saved.length) {
-          const tab = await utils.waitFor(() => findCoverDialogTab("设置竖封面"), {
-            timeout: 10000, interval: 500, message: "未找到抖音封面弹窗内的竖封面页签",
-          });
-          tab.click();
-          await utils.sleep(600);
-        } else {
-          if (isActiveCoverDialogOpen()) throw new Error("请先处理当前打开的封面编辑器");
-          beforeSignature = await openCoverDialog(utils, shape, opposite, label);
-        }
-
-        await utils.waitFor(() => findDouyinCoverUploadInput(), {
-          timeout: 30000,
-          interval: 500,
-          message: `未找到抖音${label}上传入口`,
-        });
-
-        await utils.uploadFile(cover, {
-          kind: "image",
-          inputSelector: ".dy-creator-content-modal .container-XzaV9h.upload-ZOJTUA input[type='file'].semi-upload-hidden-input, .dy-creator-content-modal .upload-ZOJTUA input[type='file'].semi-upload-hidden-input",
-          rootSelector: ".dy-creator-content-modal",
-          clickTexts: ["上传封面"],
-          hintTexts: ["上传封面", "点击上传文件或拖拽文件到这里"],
-          timeout: 30000,
-        });
-
-        await utils.waitFor(() => hasUploadedCoverPreview(), {
-          timeout: 60000,
-          interval: 500,
-          message: `抖音${label}上传后未出现预览`,
-        });
-
-        if (!dual) {
-          await bridge.updateStatus({ status: "filling", message: `抖音：${label}已上传，正在写入页面`, active: true });
-          await finishCoverDialog(utils);
-          await utils.waitFor(() => isCoverApplied(utils, shape, opposite, beforeSignature), {
-            timeout: 30000, interval: 500, message: `抖音${label}未写入页面`,
-          });
-          if (isActiveCoverDialogOpen()) {
-            closeDouyinCoverDialog();
-            await utils.sleep(800);
+    async function saveCovers() {
+      const saved = [];
+      let openedTogether = false;
+      for (const { key, landscape } of coverSlots) {
+        const label = landscape ? "横封面" : "竖封面";
+        const shape = landscape ? /横(?:版)?封面\s*4\s*[:：]\s*3/ : /竖(?:版)?封面\s*3\s*[:：]\s*4/;
+        const opposite = landscape ? /竖(?:版)?封面\s*3\s*[:：]\s*4/ : /横(?:版)?封面\s*4\s*[:：]\s*3/;
+        try {
+          await bridge.updateStatus({ status: "filling", message: `抖音：正在设置${label}`, active: true });
+          const cover = await bridge.getFile(key);
+          let beforeSignature;
+          if (openedTogether && saved.length) {
+            const tab = await utils.waitFor(() => findCoverDialogTab("设置竖封面"), {
+              timeout: 10000, interval: 500, message: "未找到抖音封面弹窗内的竖封面页签",
+            });
+            tab.click();
+            await utils.sleep(600);
+          } else {
+            if (isActiveCoverDialogOpen()) throw new Error("请先处理当前打开的封面编辑器");
+            beforeSignature = await openCoverDialog(utils, shape, opposite, label);
           }
+
+          await utils.waitFor(() => findDouyinCoverUploadInput(), {
+            timeout: 30000,
+            interval: 500,
+            message: `未找到抖音${label}上传入口`,
+          });
+
+          const previousPreview = uploadedCoverSignature();
+          await utils.uploadFile(cover, {
+            kind: "image",
+            inputSelector: ".dy-creator-content-modal .container-XzaV9h.upload-ZOJTUA input[type='file'].semi-upload-hidden-input, .dy-creator-content-modal .upload-ZOJTUA input[type='file'].semi-upload-hidden-input",
+            rootSelector: ".dy-creator-content-modal",
+            clickTexts: ["上传封面"],
+            hintTexts: ["上传封面", "点击上传文件或拖拽文件到这里"],
+            timeout: 30000,
+          });
+
+          await waitForUploadedCover(utils, bridge, cover, previousPreview, label, landscape, task.workbenchAttempt);
+
+          if (dual && !saved.length) {
+            openedTogether = Boolean(findCoverDialogTab("设置竖封面"));
+          }
+          if (!openedTogether) {
+            await bridge.updateStatus({ status: "filling", message: `抖音：${label}已上传，正在写入页面`, active: true });
+            await finishCoverDialog(utils);
+            await utils.waitFor(() => isCoverApplied(utils, shape, opposite, beforeSignature), {
+              timeout: 30000, interval: 500, message: `抖音${label}未写入页面`,
+            });
+            if (isActiveCoverDialogOpen()) {
+              closeDouyinCoverDialog();
+              await utils.sleep(800);
+            }
+          }
+          saved.push({ key, cover, label, shape, opposite });
+        } catch (error) {
+          warnings.push(`${label}需手动设置：${error.message}`);
+          if (dual) break;
         }
-        saved.push({ key, cover, label, shape, opposite });
-      } catch (error) {
-        warnings.push(`${label}需手动设置：${error.message}`);
-        if (dual) break;
       }
-    }
-    if (dual && saved.length === 2) {
-      try {
-        await bridge.updateStatus({ status: "filling", message: "抖音：横版和竖版已上传，正在保存", active: true });
-        await finishCoverDialog(utils);
-        await utils.waitFor(() => !isActiveCoverDialogOpen(), {
-          timeout: 30000, interval: 500, message: "抖音未关闭双封面编辑器",
-        });
-      } catch (error) {
-        saved.length = 0;
-        warnings.push(`双封面需手动确认：${error.message}`);
+      if (openedTogether && saved.length === 2) {
+        try {
+          await bridge.updateStatus({ status: "filling", message: "抖音：横版和竖版已上传，正在保存", active: true });
+          await bridge.updateStatus({ enterEditor: true });
+          // The second preview can appear before the crop canvas has finished drawing.
+          await utils.sleep(800);
+          const done = await finishCoverDialog(utils);
+          const modal = done.closest?.(".dy-creator-content-modal");
+          const closed = () => !isActiveCoverDialogOpen();
+          try {
+            await utils.waitFor(closed, { timeout: 12000, interval: 500, message: "抖音正在保存双封面" });
+          } catch {
+            if (!closed() && task.workbenchAttempt) {
+              await bridge.updateStatus({ enterEditor: true });
+              const retry = findCoverDialogButton("完成");
+              if (modal && retry?.closest?.(".dy-creator-content-modal") === modal &&
+                  ![...modal.querySelectorAll('[aria-busy="true"], [role="progressbar"]')].some(isVisible)) {
+                retry.click();
+              }
+            }
+            await utils.waitFor(closed, { timeout: 30000, interval: 500, message: "抖音未关闭双封面编辑器" });
+          }
+        } catch (error) {
+          saved.length = 0;
+          warnings.push(`双封面需手动确认：${error.message}`);
+        }
       }
+      return saved;
     }
 
+    let saved = await saveCovers();
     await bridge.updateStatus({ status: "filling", message: "抖音：正在核对标题和描述", active: true });
     await fillAndVerifyCopy(task.title, description, utils);
     let topicResults = [];
@@ -122,7 +142,8 @@
     }
     // Editing the second card can replace the first card's preview. Compare
     // both saved cards after all form changes have completed.
-    if (task.workbenchAttempt && saved.length) {
+    async function verifySavedCovers(saved) {
+      if (!task.workbenchAttempt || !saved.length) return;
       await bridge.updateStatus({ status: "filling", message: "抖音：正在核对官网封面", active: true });
       for (const { key, cover, label, shape, opposite } of saved) {
         try {
@@ -134,6 +155,16 @@
           warnings.push(`${label}需手动设置：${error.message}`);
         }
       }
+    }
+    await verifySavedCovers(saved);
+    if (task.workbenchAttempt && coverSlots.length && warnings.length && !isActiveCoverDialogOpen() &&
+        coverSlots.some(({ key }) => !proofs[key])) {
+      await bridge.updateStatus({ status: "filling", message: "抖音：正在重新同步官网封面", active: true });
+      warnings.length = 0;
+      for (const { key } of coverSlots) delete proofs[key];
+      saved = await saveCovers();
+      await fillAndVerifyCopy(task.title, description, utils);
+      await verifySavedCovers(saved);
     }
     return {
       message: warnings.length ? "文案已填充，封面可能需要手动确认" : "已填充，等待人工确认发布",
@@ -288,7 +319,8 @@
 
   function coverSignature(card, utils) {
     const background = card?.querySelector("[style*='background-image']")?.getAttribute("style") || "";
-    return `${utils.normalizeText(card?.textContent)}|${background}`;
+    const image = card?.querySelector("img[src]");
+    return `${utils.normalizeText(card?.textContent)}|${background}|${image?.currentSrc || image?.src || ""}`;
   }
 
   function isCoverApplied(utils, shape, opposite, beforeSignature) {
@@ -309,13 +341,41 @@
     );
   }
 
-  function hasUploadedCoverPreview() {
+  function uploadedCoverSignature() {
     const uploadArea = document.querySelector(".dy-creator-content-modal .container-XzaV9h.upload-ZOJTUA, .dy-creator-content-modal .upload-ZOJTUA");
     if (!uploadArea) {
-      return false;
+      return "";
     }
 
-    return Boolean(uploadArea.querySelector(".bg-UvmtRj, [style*='data:image'], [style*='blob:'], img[src^='data:'], img[src^='blob:']"));
+    return [...uploadArea.querySelectorAll(".bg-UvmtRj, [style*='background-image'], img[src]")]
+      .filter(isVisible)
+      .map(node => node.currentSrc || node.src || getComputedStyle(node).backgroundImage)
+      .filter(value => value && value !== "none")
+      .join("|");
+  }
+
+  async function waitForUploadedCover(utils, bridge, cover, previousPreview, label, landscape, workbenchAttempt) {
+    const comparisons = new Map();
+    await utils.waitFor(async () => {
+      const preview = uploadedCoverSignature();
+      if (preview && preview !== previousPreview) return true;
+      if (!workbenchAttempt) return false;
+      // The newer editor renders its visible preview on a canvas and keeps
+      // the source in a decoded, hidden image inside the same cover dialog.
+      const dialog = [...document.querySelectorAll(".dy-creator-content-modal")].find(isVisible);
+      const ratio = landscape ? 4 / 3 : 3 / 4;
+      const sources = dialog?.querySelectorAll("[class*='notImg-'] img, [class*='outer-img-wrap-'] > img") ?? [];
+      for (const image of sources) {
+        const url = image.currentSrc || image.src || "";
+        if (!/^(?:blob:|data:image\/)/.test(url) || !image.complete || !image.naturalHeight ||
+            Math.abs(image.naturalWidth / image.naturalHeight / ratio - 1) > 0.05) continue;
+        if (!comparisons.has(url)) {
+          comparisons.set(url, await utils.verifyCoverImage(cover, url, bridge.getCoverPreview).catch(() => false));
+        }
+        if (comparisons.get(url)) return true;
+      }
+      return false;
+    }, { timeout: 60000, interval: 500, message: `抖音${label}上传后未出现预览` });
   }
 
   function findCoverDialogTab(text) {
@@ -329,6 +389,7 @@
       timeout: 30000, interval: 500, message: "抖音封面编辑器的完成按钮不可用",
     });
     button.click();
+    return button;
   }
 
   function findCoverDialogButton(text) {
@@ -337,15 +398,17 @@
       const disabled =
         element.disabled ||
         element.getAttribute("aria-disabled") === "true" ||
-        String(element.className || "").includes("disabled");
+        element.getAttribute("aria-busy") === "true" ||
+        /disabled|loading/i.test(element.className || "");
       return normalized === text && !disabled && isVisible(element);
     });
   }
 
   function isActiveCoverDialogOpen() {
-    const contentNodes = [...document.querySelectorAll(".dy-creator-content-modal-content")].filter(isVisible);
+    // Hidden content can keep a full-size outer wrapper after the save.
+    const contentNodes = [...document.querySelectorAll(".dy-creator-content-modal-content")];
     if (contentNodes.length) {
-      return contentNodes.some((element) => !String(element.className || "").includes("animate-hide"));
+      return contentNodes.some(element => isVisible(element) && !String(element.className || "").includes("animate-hide"));
     }
 
     return [...document.querySelectorAll(".dy-creator-content-modal, .dy-creator-content-modal-wrap")].some((element) => {
@@ -376,7 +439,6 @@
     element.dispatchEvent(new MouseEvent("mousedown", options));
     element.dispatchEvent(new PointerEvent("pointerup", options));
     element.dispatchEvent(new MouseEvent("mouseup", options));
-    element.dispatchEvent(new MouseEvent("click", options));
     element.click();
   }
 
@@ -386,6 +448,7 @@
     }
     const rect = element.getBoundingClientRect();
     const style = getComputedStyle(element);
-    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none" &&
+      !element.closest?.('.dy-creator-content-modal-content-animate-hide, [inert], [hidden], [aria-hidden="true"]');
   }
 })();

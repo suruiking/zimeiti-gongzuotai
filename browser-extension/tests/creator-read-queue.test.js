@@ -38,3 +38,19 @@ test("publish sessions hold new maintenance reads and readbacks get priority aft
   await Promise.all([metrics, check]);
   assert.deepEqual(order, ["readback", "metrics"]);
 });
+
+test("one platform upload does not block a different platform's readback", async () => {
+  const release = pauseCreatorReads("wechat");
+  const order = [];
+  const metrics = runBackgroundCreatorRead(async () => { order.push("metrics"); });
+  const same = runBackgroundCreatorRead(async () => { order.push("wechat"); }, 2, "wechat");
+  const other = runBackgroundCreatorRead(async () => { order.push("douyin"); }, 2, "douyin");
+  try {
+    await setImmediate();
+    assert.deepEqual(order, ["douyin"]);
+  } finally {
+    release();
+    await Promise.all([metrics, same, other]);
+  }
+  assert.deepEqual(order, ["douyin", "wechat", "metrics"]);
+});

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import unicodedata
 from time import monotonic, sleep
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -19,9 +20,10 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .accounts import (PlatformAccount, account_profile_key, initialize_accounts, lock_publish_accounts,
+from .accounts import (ACCOUNT_ID_CONFLICT, PlatformAccount, account_identity_taken, account_profile_key,
+                       duplicate_account_identities, initialize_accounts, lock_publish_accounts,
                        open_registered_account, router as accounts_router)
-from .ego_accounts import run_ego_maintenance
+from .ego_accounts import PUBLISH_WORKER_REVISION, run_ego_maintenance
 from .ai_settings import router as ai_settings_router
 from .customer_auto import initialize_handoff_columns
 from .customer_service import router as customer_service_router
@@ -32,21 +34,29 @@ from .inbox import router as inbox_router
 from .inbox_stream import router as inbox_stream_router
 from .publish_copy import router as publish_copy_router
 from .leads import initialize_lead_columns, router as leads_router
-from .work_metrics import router as work_metrics_router
+from .work_metrics import SHANGHAI, router as work_metrics_router
 from . import creator_metrics  # Registers account collectors and their tables.
 from . import followers  # Registers follower snapshots.
 from .services import (
     ACTIVE_SYNC_STATUSES, DATA, NATIVE_SCHEDULE_PLATFORMS, PENDING_SYNC_STATUSES, PLATFORMS, QUEUED_SYNC, SYNC_PLATFORMS,
     Asset, Base, Batch, CoverAsset, DeletedBatch, PlatformSync, PublishSchedule, Task, batch_media_record, batch_record,
     claim_platform_sync, cover_record,
-    engine, initialize_publish_modes, initialize_task_accounts, mark_work_deleted, platform_sync_status, queue_platform_sync, recover_expired_syncs, submit, task_cover_record,
+    engine, initialize_publish_modes, initialize_task_accounts, mark_work_deleted, platform_sync_status, queue_platform_sync, recover_expired_syncs, submit, task_cover_record, workbench_port,
 )
 
 MAX_VIDEO = 250 * 1024 * 1024
 MAX_COVER = 10 * 1024 * 1024
 AUTO_PUBLISH_PLATFORMS = frozenset({"douyin", "wechat", "xiaohongshu", "bilibili"})
+NATIVE_SCHEDULE_RULES = {
+    "douyin": (120, 14, 1, "2 小时"),
+    "xiaohongshu": (60, 14, 1, "1 小时"),
+    "bilibili": (5, 15, 5, "5 分钟"),
+    "wechat": (0, None, 1, "0 分钟"),
+}
+SCHEDULE_UPLOAD_MINUTES = 5
 logger = logging.getLogger("uvicorn.error")
 SYNC_WORKERS: dict[tuple[int, str], float] = {}
+PUBLISH_WORKER_RELEASES: dict[tuple[int, str], str] = {}
 SYNC_WORKER_TIMEOUT = 20
 ACCOUNT_CHECK_DEADLINES: dict[int, float] = {}
 ACCOUNT_LOGIN_REPORTS: dict[tuple[int, str], tuple[float, dict, dict]] = {}
@@ -117,6 +127,7 @@ class Entry(BaseModel):
     description: str = Field(default="", max_length=2000)
     tags: list[str] | None = Field(default=None, max_length=10)
     publish_mode: Literal["manual", "automatic"] = "manual"
+    bilibili_declaration: Literal["内容无需标注", "含AI生成内容", "含虚构演绎内容", "内容含营销信息", "个人观点，仅供参考", "内容为转载"] | None = None
     cover_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     secondary_cover_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     cover_orientation: Literal["landscape", "portrait", "widescreen"] | None = None
@@ -145,11 +156,16 @@ class PublishContent(BaseModel):
 class Submission(PublishContent):
     request_id: UUID
     queue_sync: bool = False
+    allow_partial: bool = False
     current_profile: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{32})?$")
 
 
 class QueueFailure(BaseModel):
     message: str = Field(min_length=1, max_length=500)
+
+
+class PublishCheckRequest(BaseModel):
+    task_ids: list[str] = Field(min_length=1, max_length=640)
 
 
 class Result(BaseModel):
@@ -170,7 +186,7 @@ class DraftCopyEdit(DraftCopy):
 
 class SyncResult(BaseModel):
     attempt_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    status: Literal["syncing", "waiting_login", "ready", "cover_pending", "failed", "submitted", "uncertain"]
+    status: Literal["syncing", "waiting_login", "ready", "cover_pending", "failed", "launch_failed", "submitted", "uncertain"]
     message: str = Field(min_length=1, max_length=500)
     work_id: str | None = Field(default=None, min_length=1, max_length=128)
 
@@ -201,7 +217,10 @@ class PublishReadback(BaseModel):
 @app.get("/api/platforms")
 def platforms():
     return [
-        {"id": key, "name": name, "studio": studio, "supports_sync": key in SYNC_PLATFORMS}
+        {"id": key, "name": name, "studio": studio, "supports_sync": key in SYNC_PLATFORMS,
+         **({"schedule": {"min_minutes": NATIVE_SCHEDULE_RULES[key][0] + SCHEDULE_UPLOAD_MINUTES,
+                          "max_days": NATIVE_SCHEDULE_RULES[key][1], "step_minutes": NATIVE_SCHEDULE_RULES[key][2]}}
+            if key in NATIVE_SCHEDULE_RULES else {})}
         for key, (name, studio) in PLATFORMS.items()
     ]
 
@@ -287,21 +306,42 @@ def get_cover(cover_id: str):
 
 @app.post("/api/batches", status_code=201)
 def create_batch(body: Submission, request: Request, background: BackgroundTasks):
+    port = 5173 if request.url.port == 5173 else 8000
     with Session(engine) as db:
         existing = db.scalar(select(Batch).where(Batch.request_id == str(body.request_id)))
         if existing:
             if db.get(DeletedBatch, existing.id) is not None:
                 raise HTTPException(409, "这次提交的发布记录已删除，请重新创建任务")
-            return with_current_sync_profile(batch_record(db, existing), body)
+            return with_current_sync_profile(db, batch_record(db, existing), body, port)
         if db.get(Asset, body.asset_id) is None:
             raise HTTPException(404, "请重新上传视频")
         lock_publish_accounts(db, [entry.account_id for entry in body.entries if entry.account_id])
         checks, entries = publishing_checks(db, body, body.queue_sync)
-        problems = [issue for check in checks for issue in check["issues"]]
-        if problems:
-            raise HTTPException(422, problems[0])
-        port = 5173 if request.url.port == 5173 else 8000
-        record, created = submit(db, str(body.request_id), body.asset_id, entries, body.queue_sync,
+        partial = body.queue_sync and body.allow_partial
+        if not partial:
+            problems = [issue for check in checks for issue in check["issues"]]
+            if problems:
+                raise HTTPException(422, problems[0])
+        login_states = current_account_login_states(db, port) if body.queue_sync else {}
+        login_issues = {
+            "needs_login": "请先登录，再确认发布。",
+            "wrong_account": "请切换到正确账号，再确认发布。",
+            "duplicate_account": "当前登录账号已绑定到其他发布账号，请先核对账号。",
+        }
+        ready, skipped = [], []
+        for entry, check in zip(entries, checks, strict=True):
+            issues = list(check["issues"])
+            if issue := login_issues.get(login_states.get(entry["account_id"])):
+                if not partial:
+                    raise HTTPException(409, f'{entry["account_label"]}：{issue}')
+                issues.append(issue)
+            if issues:
+                skipped.append({"account_id": entry["account_id"], "issues": issues})
+            else:
+                ready.append(entry)
+        if not ready:
+            raise HTTPException(422, skipped[0]["issues"][0])
+        record, created = submit(db, str(body.request_id), body.asset_id, ready, body.queue_sync,
                                  cover_id=body.cover_id, cover_orientation=body.cover_orientation, tags=body.tags,
                                  scheduled_at=body.scheduled_at, port=port)
         if db.get(DeletedBatch, record["id"]) is not None:
@@ -309,44 +349,54 @@ def create_batch(body: Submission, request: Request, background: BackgroundTasks
         if created and body.queue_sync:
             remote_tasks = [
                 task for task in record["tasks"]
-                if task["platform_sync"]["status"] == QUEUED_SYNC and not uses_current_profile(task, body.current_profile)
+                if task["platform_sync"]["status"] == QUEUED_SYNC and (
+                    not uses_current_profile(task, body.current_profile) or
+                    not publish_worker_current(port, account_profile_key(task["account_id"], task["platform"]))
+                )
             ]
             if remote_tasks:
                 background.add_task(launch_sync_windows, record["id"], remote_tasks, port)
-        return with_current_sync_profile(record, body)
+        if created and skipped:
+            record["skipped_accounts"] = skipped
+        return with_current_sync_profile(db, record, body, port)
 
 
 def uses_current_profile(task: dict, profile: str | None) -> bool:
     return profile is not None and bool(task.get("account_id")) and account_profile_key(task["account_id"], task["platform"]) == profile
 
 
-def with_current_sync_profile(record: dict, body: Submission) -> dict:
-    if body.queue_sync and any(task.get("platform_sync", {}).get("status") == QUEUED_SYNC
-                               and uses_current_profile(task, body.current_profile) for task in record["tasks"]):
+def with_current_sync_profile(db: Session, record: dict, body: Submission, port: int) -> dict:
+    if body.queue_sync and any(
+        task.get("platform_sync", {}).get("status") == QUEUED_SYNC and uses_current_profile(task, body.current_profile)
+        and publish_worker_current(port, body.current_profile)
+        for task in record["tasks"]
+    ):
         record["local_sync_profile"] = body.current_profile
     return record
 
 
-def native_schedule_issue(platform: str, at: datetime | None) -> str:
-    if at is None or platform not in NATIVE_SCHEDULE_PLATFORMS:
+def native_schedule_issue(platform: str, at: datetime | None, *, before_upload: bool = False) -> str:
+    if at is None or platform not in NATIVE_SCHEDULE_RULES:
         return ""
+    minimum, days, step, minimum_label = NATIVE_SCHEDULE_RULES[platform]
+    name = PLATFORMS[platform][0]
+    if at.second or at.microsecond or at.astimezone(SHANGHAI).minute % step:
+        return f"{name}定时发布请按 {step} 分钟间隔选择时间。"
     lead = at - datetime.now(timezone.utc)
-    if platform == "wechat":
-        if lead <= timedelta(0) or at.second or at.microsecond:
-            return "视频号定时发表请选择未来的时间，精确到分钟。"
-        return ""
-    minimum, days, label = {"douyin": (120, 14, "2 小时"), "xiaohongshu": (60, 14, "1 小时"),
-                            "bilibili": (5, 15, "5 分钟")}[platform]
-    if not timedelta(minutes=minimum) <= lead <= timedelta(days=days) or at.second or at.microsecond:
-        return f"{PLATFORMS[platform][0]}定时发布需选 {label}后至 {days} 天内的时间。请预留上传时间。"
-    if platform == "bilibili" and at.minute % 5:
-        return "B 站定时发布请按 5 分钟间隔选择时间。"
+    if days is not None and lead > timedelta(days=days):
+        return f"{name}定时发布请选择 {days} 天内的时间。"
+    if lead <= timedelta(0) or lead < timedelta(minutes=minimum):
+        return (f"{name}定时发布请选择未来的时间。" if not minimum
+                else f"{name}定时发布至少要提前 {minimum_label}。")
+    if before_upload and lead < timedelta(minutes=minimum + SCHEDULE_UPLOAD_MINUTES):
+        return f"{name}定时发布请至少提前 {minimum + SCHEDULE_UPLOAD_MINUTES} 分钟，包含 {SCHEDULE_UPLOAD_MINUTES} 分钟上传余量。"
     return ""
 
 
 def publishing_checks(db: Session, body: PublishContent, queue_sync: bool):
     checks, entries = [], []
     seen = set()
+    identity_conflicts = duplicate_account_identities(db)
     has_video = db.get(Asset, body.asset_id) is not None and (DATA / f"{body.asset_id}.mp4").is_file()
     cover = db.get(CoverAsset, body.cover_id) if body.cover_id else None
     past_schedule = body.scheduled_at is not None and body.scheduled_at <= datetime.now(timezone.utc)
@@ -361,6 +411,8 @@ def publishing_checks(db: Session, body: PublishContent, queue_sync: bool):
         seen.add(key)
         if entry.account_id and (not account or account.platform != entry.platform):
             issues.append("账号已变更，请重新选择")
+        if account and (account.platform, account.external_id) in identity_conflicts:
+            issues.append(ACCOUNT_ID_CONFLICT)
         if queue_sync and not entry.account_id:
             issues.append("请选择发布账号")
         if queue_sync and entry.platform not in SYNC_PLATFORMS:
@@ -383,24 +435,30 @@ def publishing_checks(db: Session, body: PublishContent, queue_sync: bool):
             if entry.platform in allowed and entry.cover_orientation not in allowed[entry.platform]:
                 issues.append("请选择此平台支持的封面比例")
         if entry.secondary_cover_id:
-            if (entry.platform != "douyin" or not entry.cover_id or entry.cover_orientation not in {"landscape", "portrait"}
-                    or entry.secondary_cover_id == entry.cover_id):
-                issues.append("抖音双封面需要分别选用横版和竖版图片")
+            valid_pair = (entry.platform == "douyin" and entry.cover_orientation in {"landscape", "portrait"}) or (
+                entry.platform == "wechat" and entry.cover_orientation == "portrait" and entry.cover_target == "wechat_profile")
+            if not valid_pair or not entry.cover_id or entry.secondary_cover_id == entry.cover_id:
+                issues.append("双封面需要分别选用横版和竖版图片")
             secondary = db.get(CoverAsset, entry.secondary_cover_id)
             if not secondary or not secondary.path.is_file():
-                issues.append("找不到抖音的另一张封面，请重新上传封面")
+                issues.append("找不到另一张封面，请重新上传封面")
         if entry.cover_target:
             ratio = {"wechat_profile": "portrait", "wechat_share": "landscape"}[entry.cover_target]
             if entry.platform != "wechat" or not entry.cover_id or entry.cover_orientation != ratio:
                 issues.append("视频号个人主页卡片用 3:4，分享卡片用 4:3。请选择对应封面。")
         if not title:
             issues.append("请填写标题")
+        elif entry.platform == "wechat" and any(
+            char not in '《》〈〉“”‘’「」『』"\'：:+＋?？%％℃' and unicodedata.category(char)[0] in "PS"
+            for char in title
+        ):
+            issues.append("视频号短标题含不支持的符号，请在视频号文案中改用空格或官网支持的符号。")
         if past_schedule:
             issues.append("定时时间已过，请重新选择")
-        if schedule_issue := native_schedule_issue(entry.platform, body.scheduled_at):
+        if schedule_issue := native_schedule_issue(entry.platform, body.scheduled_at, before_upload=True):
             issues.append(schedule_issue)
-        if body.scheduled_at and entry.publish_mode != "automatic":
-            issues.append("定时发布需要启用自动发表")
+        if body.scheduled_at and not queue_sync:
+            issues.append("定时发布需要确认并开始同步")
         automatic_issues = []
         if entry.platform not in AUTO_PUBLISH_PLATFORMS:
             automatic_issues.append("该平台暂不支持自动发表")
@@ -408,8 +466,12 @@ def publishing_checks(db: Session, body: PublishContent, queue_sync: bool):
             automatic_issues.append("请先在账号管理登记平台账号 ID")
         elif entry.platform == "douyin" and (len(title) > 30 or len("\n".join(filter(None, (entry.description.strip(), suffix)))) > 1000):
             automatic_issues.append("自动发表要求标题不超过 30 字，简介含话题不超过 1000 字")
+        if entry.bilibili_declaration and entry.platform != "bilibili":
+            issues.append("创作声明仅适用于 B 站")
         if entry.publish_mode == "automatic":
             issues.extend(automatic_issues)
+            if entry.platform == "bilibili" and not entry.bilibili_declaration:
+                issues.append("B 站自动投稿需要先选择创作声明")
             if not queue_sync:
                 issues.append("自动发表需要确认并开始同步")
         checks.append({"account_id": entry.account_id, "issues": issues, "automatic_issues": automatic_issues})
@@ -419,6 +481,7 @@ def publishing_checks(db: Session, body: PublishContent, queue_sync: bool):
             "title": title, "description": entry.description.strip(),
             "tags": entry.tags,
             "publish_mode": entry.publish_mode,
+            "bilibili_declaration": entry.bilibili_declaration,
             "publish_account_id": account.external_id if account else "",
             "cover_id": entry.cover_id, "cover_orientation": entry.cover_orientation if entry.cover_id else None,
             "secondary_cover_id": entry.secondary_cover_id,
@@ -434,10 +497,13 @@ def preflight_publish(body: PublishContent):
     return checks
 
 
-def sync_launch_failed(db: Session, task_ids: list[str], message: str):
-    db.execute(update(PlatformSync).where(
+def sync_launch_failed(db: Session, task_ids: list[str], message: str, queued_before: str | None = None):
+    queued = update(PlatformSync).where(
         PlatformSync.task_id.in_(task_ids), PlatformSync.status == QUEUED_SYNC,
-    ).values(status="failed", message=message[:500], updated_at=datetime.now(timezone.utc).isoformat()))
+    )
+    if queued_before is not None:
+        queued = queued.where(PlatformSync.updated_at <= queued_before)
+    db.execute(queued.values(status="launch_failed", message=message[:500], updated_at=datetime.now(timezone.utc).isoformat()))
     db.commit()
 
 
@@ -449,7 +515,7 @@ def sync_worker_online(port: int, profile: str) -> bool:
 def account_connections(request: Request):
     port = 5173 if request.url.port == 5173 else 8000
     with Session(engine) as db:
-        return {account.id: sync_worker_online(port, account_profile_key(account.id, account.platform))
+        return {account.id: publish_worker_current(port, account_profile_key(account.id, account.platform))
                 for account in db.scalars(select(PlatformAccount))}
 
 
@@ -463,22 +529,31 @@ def account_login_states(request: Request):
     port = 5173 if request.url.port == 5173 else 8000
     now = monotonic()
     ACCOUNT_CHECK_DEADLINES[port] = now + 12
-    states = {}
     with Session(engine) as db:
-        for account in db.scalars(select(PlatformAccount)):
-            profile = account_profile_key(account.id, account.platform)
-            report = ACCOUNT_LOGIN_REPORTS.get((port, profile))
-            if not report:
-                continue
-            checked, accounts, identities = report
-            status = accounts.get(account.platform)
-            seen_id = identities.get(account.platform)
-            if status == "logged_in" and account.external_id and seen_id and account.external_id != seen_id:
-                status = "wrong_account"
-            if not sync_worker_online(port, profile) or now - checked > 45:
-                status = "last_logged_in" if status == "logged_in" else None
-            if status:
-                states[account.id] = status
+        return current_account_login_states(db, port)
+
+
+def current_account_login_states(db: Session, port: int):
+    now = monotonic()
+    states = {}
+    accounts = list(db.scalars(select(PlatformAccount)))
+    registered = {(account.platform, account.external_id) for account in accounts if account.external_id}
+    for account in accounts:
+        profile = account_profile_key(account.id, account.platform)
+        report = ACCOUNT_LOGIN_REPORTS.get((port, profile))
+        if not report:
+            continue
+        checked, statuses, identities = report
+        status = statuses.get(account.platform)
+        seen_id = identities.get(account.platform)
+        if status == "logged_in" and account.external_id and seen_id and account.external_id != seen_id:
+            status = "wrong_account"
+        if status == "logged_in" and not account.external_id and (account.platform, seen_id) in registered:
+            status = "duplicate_account"
+        if not sync_worker_online(port, profile) or now - checked > 45:
+            status = "last_logged_in" if status == "logged_in" else None
+        if status:
+            states[account.id] = status
     return states
 
 
@@ -493,16 +568,25 @@ def report_account_login(body: AccountLoginReport, request: Request, x_zolytech_
     return {"ok": True}
 
 
+def publish_worker_current(port: int, profile: str | None) -> bool:
+    return profile is not None and sync_worker_online(port, profile) and (
+        PUBLISH_WORKER_RELEASES.get((port, profile)) == PUBLISH_WORKER_REVISION
+    )
+
+
 @app.get("/api/publish/queue-worker")
 def poll_publish_queue(request: Request, x_zolytech_worker: Literal["1"] = Header(),
                        x_zolytech_profile: str = Header(default="", pattern=r"^(?:[0-9a-f]{32})?$"),
-                       include_editors: bool = False, x_zolytech_browser: str = Header(default="")):
+                       include_editors: bool = False, x_zolytech_browser: str = Header(default=""),
+                       x_zolytech_publish_revision: str = Header(default="")):
     if x_zolytech_browser != "ego":
         raise HTTPException(409, "请使用已绑定账号的 ego lite 同步助手")
     port = 5173 if request.url.port == 5173 else 8000
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat()
+    SYNC_WORKERS[(port, x_zolytech_profile)] = monotonic()
+    PUBLISH_WORKER_RELEASES[(port, x_zolytech_profile)] = x_zolytech_publish_revision
     with Session(engine) as db:
-        queued = db.execute(
+        queued = (
             select(Task.id, Task.platform, Task.account_id, PlatformAccount.external_id)
             .join(PlatformSync, PlatformSync.task_id == Task.id)
             .join(PlatformAccount, PlatformAccount.id == Task.account_id)
@@ -511,10 +595,11 @@ def poll_publish_queue(request: Request, x_zolytech_worker: Literal["1"] = Heade
                    Task.status.in_(("manual", "failed")), DeletedBatch.batch_id.is_(None),
                    PlatformAccount.platform == Task.platform)
             .order_by(PlatformSync.updated_at)
-        ).mappings().all()
-        tasks = [dict(item) for item in queued
+        )
+        tasks = [dict(item) for item in db.execute(queued).mappings()
                  if account_profile_key(item["account_id"], item["platform"]) == x_zolytech_profile]
-    SYNC_WORKERS[(port, x_zolytech_profile)] = monotonic()
+    if x_zolytech_publish_revision != PUBLISH_WORKER_REVISION:
+        tasks = []
     if include_editors:
         editors = [{"id": key, "task_id": command["task_id"]} for key, command in list(EDITOR_COMMANDS.items())
                    if command["port"] == port and command["profile"] == x_zolytech_profile
@@ -550,28 +635,44 @@ def launch_sync_windows(batch_id: str, tasks: list[dict], port: int):
             account_id, ids = profiles.setdefault(key, (task["account_id"], []))
             ids.append(task["id"])
     for profile, (account_id, ids) in profiles.items():
-        if sync_worker_online(port, profile):
-            continue
         with Session(engine) as db:
+            if publish_worker_current(port, profile):
+                continue
             account = db.get(PlatformAccount, account_id)
+            if not account:
+                sync_launch_failed(db, ids, "账号已变更，请重新选择。")
+                continue
+            message = "同步助手未接入新版发布队列。请在账号管理打开检查，再重试同步。"
             try:
-                if not account:
-                    raise HTTPException(409, "账号已变更，请重新选择")
                 open_registered_account(account, port, sync_batch=batch_id)
             except HTTPException as error:
-                # The existing window may be waking up its background worker.
-                for _ in range(4):
-                    if sync_worker_online(port, profile):
-                        break
-                    sleep(1)
-                else:
-                    sync_launch_failed(db, ids, str(error.detail))
+                message = str(error.detail)
+            # The launcher reporting success does not prove the worker can take tasks.
+            for _ in range(12):
+                if publish_worker_current(port, profile):
+                    break
+                sleep(1)
+            else:
+                if not publish_worker_current(port, profile):
+                    sync_launch_failed(db, ids, message)
+
+
+def fail_disconnected_publish_queue(db: Session):
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    waiting = db.execute(select(Task.id, Task.account_id, Task.platform).join(PlatformSync).where(
+        Task.account_id.is_not(None), PlatformSync.status == QUEUED_SYNC, PlatformSync.updated_at <= cutoff,
+    ))
+    offline = [task_id for task_id, account_id, platform in waiting
+               if not any(publish_worker_current(port, account_profile_key(account_id, platform)) for port in (5173, 8000))]
+    if offline:
+        sync_launch_failed(db, offline, "同步助手离线或版本不匹配。请在账号管理打开检查，再重试同步。", cutoff)
 
 
 def dispatch_due_publish_schedules():
     now = datetime.now(timezone.utc).isoformat()
     with Session(engine) as db:
         recover_expired_syncs(db)
+        fail_disconnected_publish_queue(db)
         due = db.execute(
             select(PublishSchedule.batch_id, PublishSchedule.port)
             .where(PublishSchedule.status == "pending", PublishSchedule.scheduled_at <= now)
@@ -728,13 +829,13 @@ def retry_bound_sync(
         state = platform_sync_status(sync)["status"] if sync else None
         if task.platform in WORK_LINKS and task.platform_work_id:
             raise HTTPException(409, "此任务已关联平台作品，请先查看该作品")
-        manual_ready = resync and task.publish_mode == "manual" and task.status == "manual" and state == "ready"
+        manual_ready = resync and task.status == "manual" and state == "ready"
         domestic = task.platform in WORK_LINKS
         retry_review = domestic and not task.platform_work_id and state in {"failed", "cover_pending", "ready", "copy_changed", "uncertain", "retry_check", "retry_confirm"}
         confirmed = retry_review and state == "retry_confirm" and confirm_retry == sync.attempt_id
         if confirm_retry and not confirmed:
             raise HTTPException(409, "重试核对已失效，请刷新记录后重新核对")
-        allowed = manual_ready or state in {None, "cover_pending", "failed", "copy_changed", QUEUED_SYNC}
+        allowed = manual_ready or state in {None, "cover_pending", "failed", "launch_failed", "copy_changed", QUEUED_SYNC}
         if not retry_review and (task.status not in {"manual", "failed"} or not allowed):
             raise HTTPException(409, "该任务暂不能重新启动同步")
         if retry_review and task.status not in {"manual", "failed", "uncertain"}:
@@ -750,9 +851,11 @@ def retry_bound_sync(
                 sync.message = "重试前正在核对平台作品，避免重复发布。"
             db.commit()
             with READBACK_LOCK:
-                READBACK_REQUESTS.setdefault((8000, bound_profile), set()).add(task.id)
+                READBACK_REQUESTS.setdefault((workbench_port(), bound_profile), set()).add(task.id)
             return {"ok": True, "checking": True}
-        if task.native_schedule_at and (issue := native_schedule_issue(task.platform, datetime.fromisoformat(task.native_schedule_at))):
+        if account_identity_taken(db, account, account.external_id):
+            raise HTTPException(409, ACCOUNT_ID_CONFLICT)
+        if task.native_schedule_at and (issue := native_schedule_issue(task.platform, datetime.fromisoformat(task.native_schedule_at), before_upload=True)):
             if not confirmed:
                 raise HTTPException(409, issue)
             task.status = "manual"
@@ -778,7 +881,7 @@ def retry_bound_sync(
             db.commit()
         except IntegrityError:
             raise HTTPException(409, "该任务正在同步") from None
-        if current_profile == bound_profile:
+        if current_profile == bound_profile and publish_worker_current(port, bound_profile):
             return {"ok": True, "local_sync_profile": current_profile, "batch_id": task.batch_id}
         background.add_task(launch_sync_windows, task.batch_id, [
             {"id": task.id, "account_id": task.account_id, "platform": task.platform},
@@ -804,22 +907,28 @@ def start_extension_sync(
     x_zolytech_douyin_landscape_cover: str = Header(default=""),
     x_zolytech_douyin_schedule: str = Header(default=""),
     x_zolytech_native_schedule: str = Header(default=""),
+    x_zolytech_manual_schedule: str = Header(default=""),
+    x_zolytech_bilibili_manual_declaration: str = Header(default=""),
     x_zolytech_platform_covers: str = Header(default=""),
     x_zolytech_wechat_cover_target: str = Header(default=""),
     x_zolytech_xhs_cover_verify: str = Header(default=""),
     x_zolytech_saved_cover_verify: str = Header(default=""),
     x_zolytech_douyin_dual_cover: str = Header(default=""),
+    x_zolytech_wechat_cover_verify: str = Header(default=""),
 ):
     return start_sync(task_id, SYNC_PLATFORMS, x_zolytech_profile, x_zolytech_auto_publish,
                       x_zolytech_platform, media_supported=x_zolytech_media == "1",
                       xhs_topics=x_zolytech_xhs_topics == "1", douyin_topics=x_zolytech_douyin_topics == "1",
                       douyin_landscape_cover=x_zolytech_douyin_landscape_cover == "1",
                       native_schedule=x_zolytech_native_schedule.split(","),
+                      manual_schedule=x_zolytech_manual_schedule == "1",
+                      bilibili_manual_declaration=x_zolytech_bilibili_manual_declaration == "1",
                       legacy_douyin_schedule=x_zolytech_douyin_schedule == "1",
                       platform_covers=x_zolytech_platform_covers == "1",
                       wechat_cover_target=x_zolytech_wechat_cover_target == "1", xhs_cover_verify=x_zolytech_xhs_cover_verify == "1",
                       saved_cover_verify=x_zolytech_saved_cover_verify == "1",
-                      douyin_dual_cover=x_zolytech_douyin_dual_cover == "1")
+                      douyin_dual_cover=x_zolytech_douyin_dual_cover == "1",
+                      wechat_cover_verify=x_zolytech_wechat_cover_verify == "1")
 
 
 def start_sync(
@@ -828,6 +937,7 @@ def start_sync(
     douyin_topics: bool = False, douyin_landscape_cover: bool = False, native_schedule: tuple[str, ...] | list[str] = (),
     legacy_douyin_schedule: bool = False, platform_covers: bool = False, wechat_cover_target: bool = False,
     xhs_cover_verify: bool = False, saved_cover_verify: bool = False, douyin_dual_cover: bool = False,
+    wechat_cover_verify: bool = False, manual_schedule: bool = False, bilibili_manual_declaration: bool = False,
 ):
     with Session(engine) as db:
         task = db.get(Task, task_id)
@@ -841,6 +951,8 @@ def start_sync(
             account = db.get(PlatformAccount, task.account_id)
             if not account or account.platform != task.platform or profile_key != account_profile_key(task.account_id, task.platform):
                 raise HTTPException(409, "请在此任务绑定的账号窗口同步")
+            if account_identity_taken(db, account, account.external_id):
+                raise HTTPException(409, ACCOUNT_ID_CONFLICT)
         elif profile_key:
             lock_publish_accounts(db, [profile_key])
             account = db.get(PlatformAccount, profile_key)
@@ -852,10 +964,16 @@ def start_sync(
         if task.account_id and task.platform in WORK_LINKS and previous_sync and platform_sync_status(previous_sync)["status"] != QUEUED_SYNC:
             raise HTTPException(409, "重试前请先在工作台核对平台作品状态")
         if task.native_schedule_at:
+            if task.publish_mode == "manual" and not manual_schedule:
+                raise HTTPException(409, "请重新加载新版同步助手后重试，才能同步预约设置供手动确认。")
             if task.platform not in native_schedule and not (task.platform == "douyin" and legacy_douyin_schedule):
                 raise HTTPException(409, "请重新加载新版同步助手后重试，才能提交平台定时预约。")
             if issue := native_schedule_issue(task.platform, datetime.fromisoformat(task.native_schedule_at)):
                 raise HTTPException(409, issue)
+        if task.bilibili_declaration:
+            supported = bilibili_manual_declaration if task.publish_mode == "manual" else manual_schedule
+            if not supported:
+                raise HTTPException(409, "请重新加载新版同步助手后重试，才能同步 B 站创作声明。")
         if task.publish_mode == "automatic":
             advertised = {"douyin"} if auto_supported == "1" else set(auto_supported.split(","))
             if task.platform not in advertised:
@@ -880,11 +998,12 @@ def start_sync(
                 raise HTTPException(404, "找不到此平台的封面，请重新上传")
             media.update(custom_cover)
         if task.secondary_cover_id:
-            if not douyin_dual_cover:
-                raise HTTPException(409, "请重新加载新版同步助手后重试，才能同步抖音双封面。")
+            dual_cover = {"douyin": douyin_dual_cover, "wechat": wechat_cover_verify}
+            if not dual_cover.get(task.platform):
+                raise HTTPException(409, "请重新加载新版同步助手后重试，才能同步双封面。")
             secondary = media.get("secondary_cover")
             if not secondary or not (DATA / f'{secondary["id"]}.cover').is_file():
-                raise HTTPException(404, "找不到抖音的另一张封面")
+                raise HTTPException(404, "找不到另一张封面")
         if media and not media_supported:
             raise HTTPException(409, "这条任务包含封面或话题，请重新加载新版同步助手后重试。")
         if task.platform == "xiaohongshu" and media.get("tags") and not xhs_topics:
@@ -893,6 +1012,8 @@ def start_sync(
             raise HTTPException(409, "请重新加载新版同步助手后重试，才能核验小红书官网封面。")
         if task.platform in {"douyin", "bilibili", "wechat"} and task.publish_mode == "automatic" and media.get("cover") and not saved_cover_verify:
             raise HTTPException(409, "请重新加载新版同步助手后重试，才能核验官网封面。")
+        if task.platform == "wechat" and task.publish_mode == "automatic" and media.get("cover") and not wechat_cover_verify:
+            raise HTTPException(409, "请重新加载新版同步助手后重试，才能自动发表视频号自定义封面。")
         if task.platform == "douyin" and media.get("tags") and not douyin_topics:
             raise HTTPException(409, "请重新加载新版同步助手后重试，才能核对抖音官网话题。")
         if task.platform == "douyin" and media.get("cover_orientation") == "landscape" and not douyin_landscape_cover:
@@ -907,6 +1028,7 @@ def start_sync(
             "title": task.title, "description": task.description,
             "publish_mode": task.publish_mode, "publish_account_id": task.publish_account_id,
             **({"native_schedule_at": task.native_schedule_at} if task.native_schedule_at else {}),
+            **({"bilibili_declaration": task.bilibili_declaration} if task.bilibili_declaration else {}),
             "asset": {"id": asset.id, "filename": asset.filename, "size": asset.size},
             **media,
         }
@@ -931,17 +1053,21 @@ def finish_sync(task_id: str, body: SyncResult, supported_platforms: set[str] | 
             lock_publish_accounts(db, [task.account_id])
             db.refresh(task)
         phase = ACTIVE_SYNC_STATUSES
+        if body.status == "launch_failed" and task.account_id:
+            if profile_key != account_profile_key(task.account_id, task.platform):
+                raise HTTPException(409, "请在此任务绑定的账号窗口操作")
         if body.status in {"ready", "cover_pending"} and task.publish_mode == "automatic":
             bound_automatic_task(db, task_id, profile_key)
             phase = ACTIVE_SYNC_STATUSES | {"submitting"}
-        if body.status == "failed" and task.native_schedule_at:
+        if body.status == "failed" and task.native_schedule_at and task.publish_mode == "automatic":
             bound_automatic_task(db, task_id, profile_key)
             phase = ACTIVE_SYNC_STATUSES | {"submitting"}
         if body.status in {"submitted", "uncertain"}:
             bound_automatic_task(db, task_id, profile_key)
             if task.platform == "douyin" and (body.status == "submitted") != bool(body.work_id):
                 raise HTTPException(422, "已提交状态需要有效的抖音作品编号")
-            if body.work_id and (body.status != "submitted" or not re.fullmatch(WORK_LINKS[task.platform][0], body.work_id)):
+            receipt_id_allowed = body.status == "submitted" or task.platform == "bilibili"
+            if body.work_id and (not receipt_id_allowed or not re.fullmatch(WORK_LINKS[task.platform][0], body.work_id)):
                 raise HTTPException(422, "提交回执的作品编号格式有误")
             phase = {"submitting", "uncertain", "retry_check", "retry_confirm"} if body.status == "submitted" and task.status == "uncertain" else {"submitting"}
             if body.work_id and db.scalar(select(Task.id).where(
@@ -987,6 +1113,9 @@ def claim_publish_dispatch(task_id: str, body: PublishDispatch, x_zolytech_sync:
         lock_publish_accounts(db, [task.account_id])
         db.refresh(task)
         bound_automatic_task(db, task_id, x_zolytech_profile)
+        account = db.get(PlatformAccount, task.account_id)
+        if account_identity_taken(db, account, account.external_id):
+            raise HTTPException(409, ACCOUNT_ID_CONFLICT)
         if task.status not in {"manual", "failed"} or body.account_id != task.publish_account_id:
             raise HTTPException(409, "发布任务与已登录账号不一致")
         if task.native_schedule_at and (issue := native_schedule_issue(task.platform, datetime.fromisoformat(task.native_schedule_at))):
@@ -1011,7 +1140,7 @@ def readback_context(db: Session, task: Task):
         raise HTTPException(409, "此平台暂未接入作品回查")
     retry_states = {"retry_check", "retry_confirm"}
     awaiting_manual = task.status in {"manual", "failed"} and sync and sync.status in ({"ready", "cover_pending", "failed"} | retry_states)
-    recover_schedule = bool(awaiting_manual and task.native_schedule_at and sync.status in ({"failed", "cover_pending"} | retry_states))
+    recover_schedule = bool(awaiting_manual and task.native_schedule_at)
     submitted = task.status in {"submitted", "review", "uncertain"} and sync and sync.status in ({"submitted", "uncertain"} | retry_states)
     if not (awaiting_manual or submitted):
         raise HTTPException(409, "当前任务无需回查")
@@ -1021,7 +1150,7 @@ def readback_context(db: Session, task: Task):
     manual = bool(awaiting_manual or task.publish_mode != "automatic")
     batch = db.get(Batch, task.batch_id) if manual else None
     return dict(platform=task.platform, account_id=task.publish_account_id or account.external_id, work_id=task.platform_work_id,
-                title=task.title, description=task.description, submitted_at=sync.updated_at,
+                title=task.title, description=task.description, tags=task.tags if task.tags is not None else batch_media_record(db, task.batch_id).get("tags", []), submitted_at=sync.updated_at,
                 scheduled_at=task.native_schedule_at, manual=manual, recover_schedule=recover_schedule, attempt_id=sync.attempt_id,
                 retry_check=sync.status in retry_states or task.status == "uncertain",
                 created_at=batch.created_at if batch else sync.updated_at)
@@ -1124,6 +1253,36 @@ def maintenance_page():
     return '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>工作台后台采集</title><body>正在核对平台作品与数据</body></html>'
 
 
+def publishing_platforms_by_profile(db, now):
+    running = db.execute(select(Task.account_id, Task.platform).join(PlatformSync, PlatformSync.task_id == Task.id)
+        .where(Task.account_id.is_not(None), PlatformSync.status.in_(("queued", "syncing", "waiting_login", "submitting")),
+               PlatformSync.updated_at > (now - timedelta(minutes=8)).isoformat()))
+    profiles = {}
+    for account_id, platform in running:
+        profiles.setdefault(account_profile_key(account_id, platform), set()).add(platform)
+    return profiles
+
+
+def readback_window(task, sync, now):
+    updated = datetime.fromisoformat(sync.updated_at)
+    planned = datetime.fromisoformat(task.native_schedule_at) if task.native_schedule_at else None
+    # The first check after publication time must not inherit a reservation's backoff.
+    if task.status in {"submitted", "review", "uncertain"}:
+        if planned and now >= planned:
+            return "due", planned + timedelta(seconds=15)
+        if planned and task.status != "uncertain":
+            return "reserved", planned + timedelta(seconds=15)
+        if task.status == "uncertain":
+            return "receipt", updated + timedelta(seconds=10)
+        return "processing", updated + timedelta(seconds=30)
+    return "manual", updated + timedelta(seconds=30)
+
+
+def readback_delay(phase, rounds):
+    delays = (20, 45, 120, 600, 3600) if phase in {"receipt", "due"} else (120, 600, 3600)
+    return delays[min(rounds, len(delays) - 1)]
+
+
 def plan_creator_maintenance(port, busy, next_collection, next_check):
     now = datetime.now(timezone.utc)
     tick = monotonic()
@@ -1132,40 +1291,47 @@ def plan_creator_maintenance(port, busy, next_collection, next_check):
     requested_ids = set().union(*requests.values())
     jobs = {}
     with Session(engine) as db:
-        publishing = db.execute(select(Task.account_id, Task.platform).join(PlatformSync, PlatformSync.task_id == Task.id)
-            .where(Task.account_id.is_not(None), PlatformSync.status.in_(("queued", "syncing", "waiting_login", "submitting")),
-                   PlatformSync.updated_at > (now - timedelta(minutes=8)).isoformat()))
-        busy = busy | {account_profile_key(account_id, platform) for account_id, platform in publishing}
+        publishing = publishing_platforms_by_profile(db, now)
         profiles = {account_profile_key(account.id, account.platform)
                     for account in db.scalars(select(PlatformAccount).where(PlatformAccount.external_id != ""))}
         due = creator_metrics.collection_profiles_due(db, (now - timedelta(hours=6)).isoformat())
+        priorities = {}
         for profile in sorted(profiles - busy):
-            collect = creator_metrics.collection_requested(port, profile) or (
-                profile in due and tick >= next_collection.get(profile, 0))
+            requested_collection = profile not in publishing and creator_metrics.collection_requested(port, profile)
+            priorities[profile] = 0 if requested_collection else 4
+            collect = profile not in publishing and (requested_collection or (
+                profile in due and tick >= next_collection.get(profile, 0)))
             jobs[profile] = (collect, [])
         candidates = readback_candidates(db, requested_ids)
         active_keys = set()
-        for task in sorted(candidates, key=lambda task: task.id not in requested_ids):
+        ranked = []
+        for task in candidates:
             profile = account_profile_key(task.account_id, task.platform)
             sync = db.get(PlatformSync, task.id)
-            key = (task.id, sync.attempt_id, sync.status, task.status)
+            phase, earliest = readback_window(task, sync, now)
+            recent = now - earliest < timedelta(minutes=15)
+            # Avoid a burst of frequent retries for historical records after a restart.
+            cadence = phase if recent else "historical"
+            key = (task.id, sync.attempt_id, sync.status, task.status, cadence)
             active_keys.add(key)
-            entry = jobs.get(profile)
-            if not entry or len(entry[1]) >= (1 if entry[0] else 3):
-                continue
             requested = task.id in requests.get(profile, ())
-            if not requested:
-                earliest = datetime.fromisoformat(sync.updated_at) + timedelta(seconds=30)
-                if task.native_schedule_at and task.status in {"submitted", "review"}:
-                    earliest = max(earliest, datetime.fromisoformat(task.native_schedule_at) + timedelta(minutes=1))
-                if now < earliest or tick < next_check.get(key, (0, 0))[1]:
-                    continue
+            if not requested and (now < earliest or tick < next_check.get(key, (0, 0))[1]):
+                continue
+            priority = 0 if requested else {"receipt": 1, "due": 1, "processing": 2}.get(cadence, 3)
+            ranked.append((priority, task, profile, key))
+        for priority, task, profile, key in sorted(ranked, key=lambda item: item[0]):
+            entry = jobs.get(profile)
+            if not entry or task.platform in publishing.get(profile, ()) or len(entry[1]) >= (1 if entry[0] else 3):
+                continue
             try:
                 bound_readback_task(db, task.id, profile)
                 readback_context(db, task)
             except HTTPException:
                 continue
+            if entry[0] and priorities[profile] == 0 and priority > 1:
+                continue
             entry[1].append(key)
+            priorities[profile] = min(priorities[profile], priority)
     for key in next_check.keys() - active_keys:
         del next_check[key]
     with READBACK_LOCK:
@@ -1173,18 +1339,22 @@ def plan_creator_maintenance(port, busy, next_collection, next_check):
             pending = READBACK_REQUESTS.get((port, profile))
             if pending is not None:
                 pending.difference_update(ids - {key[0] for key in active_keys})
-    return [(profile, collect, keys) for profile, (collect, keys) in jobs.items() if collect or keys]
+    # The worker takes only two profiles. Historical checks must yield to a user request.
+    pending_jobs = [(profile, collect, keys) for profile, (collect, keys) in jobs.items() if collect or keys]
+    return sorted(pending_jobs, key=lambda job: priorities[job[0]])
 
 
 async def run_creator_maintenance(stop: asyncio.Event):
-    port = 8000
+    port = workbench_port()
     running = {}
     next_collection = {}
     next_check = {}
 
     def run(profile, collect, keys):
         try:
-            run_ego_maintenance(profile, port, collect, [key[0] for key in keys])
+            with Session(engine) as db:
+                active = publishing_platforms_by_profile(db, datetime.now(timezone.utc))
+            run_ego_maintenance(profile, port, collect, [key[0] for key in keys], allow_reload=profile not in active)
         except Exception as error:
             logger.info("后台作品检查未完成：%s", getattr(error, "detail", str(error)))
             for task_id, attempt_id, *_ in keys:
@@ -1213,7 +1383,7 @@ async def run_creator_maintenance(stop: asyncio.Event):
                         READBACK_REQUESTS.get((port, profile), set()).difference_update(key[0] for key in keys)
                     for key in keys:
                         rounds = next_check.get(key, (0, 0))[0]
-                        next_check[key] = (rounds + 1, monotonic() + (120, 600, 3600)[min(rounds, 2)])
+                        next_check[key] = (rounds + 1, monotonic() + readback_delay(key[-1], rounds))
                     running[profile] = asyncio.create_task(asyncio.to_thread(run, profile, collect, keys))
         except Exception:
             logger.exception("无法安排后台作品任务")
@@ -1236,8 +1406,29 @@ def open_publish_check(task_id: str, request: Request):
         bound_readback_task(db, task_id, profile)
         readback_context(db, task)
         with READBACK_LOCK:
-            READBACK_REQUESTS.setdefault((8000, profile), set()).add(task.id)
+            READBACK_REQUESTS.setdefault((workbench_port(), profile), set()).add(task.id)
     return {"ok": True}
+
+
+@app.post("/api/publish/checks")
+def check_publish_tasks(body: PublishCheckRequest):
+    checks = {}
+    port = workbench_port()
+    with Session(engine) as db:
+        recover_expired_syncs(db)
+        tasks = db.scalars(select(Task).where(Task.id.in_(set(body.task_ids)), Task.account_id.is_not(None))).all()
+        for task in tasks:
+            profile = account_profile_key(task.account_id, task.platform)
+            try:
+                bound_readback_task(db, task.id, profile)
+                readback_context(db, task)
+            except HTTPException:
+                continue
+            checks.setdefault(profile, set()).add(task.id)
+    with READBACK_LOCK:
+        for profile, ids in checks.items():
+            READBACK_REQUESTS.setdefault((port, profile), set()).update(ids)
+    return {"queued": sum(map(len, checks.values()))}
 
 
 @app.patch("/api/tasks/{task_id}/extension-publish-status")
@@ -1258,6 +1449,12 @@ def save_publish_readback(task_id: str, body: PublishReadback, x_zolytech_sync: 
         now = datetime.now(timezone.utc)
         if body.status == "submitted" and (not body.observed_at or body.observed_at > now + timedelta(days=31)):
             raise HTTPException(409, "官网预约时间无效")
+        if task.platform == "bilibili" and task.status == "uncertain" and task.publish_mode == "automatic" and task.native_schedule_at:
+            planned = datetime.fromisoformat(task.native_schedule_at)
+            if body.status == "submitted" and abs(body.observed_at - planned) >= timedelta(minutes=1):
+                raise HTTPException(409, "B 站返回的预约时间与任务不一致，请核对原稿件")
+            if body.status in {"published", "review"} and (not body.observed_at or body.observed_at < planned - timedelta(minutes=1)):
+                raise HTTPException(409, "B 站稿件时间早于原预约时间，请核对原稿件")
         if body.status == "published":
             if (not body.observed_at and context["scheduled_at"]) or (body.observed_at and body.observed_at > now + timedelta(minutes=5)):
                 raise HTTPException(409, "官网发表时间未确认")
@@ -1353,9 +1550,10 @@ def mark_platform_deleted(task_id: str):
         db.refresh(task)
         if db.get(DeletedBatch, task.batch_id):
             raise HTTPException(404, "找不到发布任务")
-        if task.status not in {"published", "deleted"}:
-            raise HTTPException(409, "只有已发布的作品可以标记为平台已删除")
-        if task.status == "published":
+        reservation = task.status == "submitted" and task.native_schedule_at and task.platform_work_id
+        if task.status not in {"published", "deleted"} and not reservation:
+            raise HTTPException(409, "仅支持标记已发布的作品或已确认的预约")
+        if task.status != "deleted":
             mark_work_deleted(db, task, "已确认作品在平台删除。")
             db.commit()
         return batch_record(db, db.get(Batch, task.batch_id))
@@ -1400,8 +1598,7 @@ def get_official_editor(task_id: str, x_zolytech_sync: Literal["1"] = Header(), 
         if profile != x_zolytech_profile:
             raise HTTPException(409, "请在这条任务绑定的账号窗口打开发布页")
         sync = db.get(PlatformSync, task_id)
-        if task.status != "manual" or not sync or not (sync.status == "cover_pending" or
-                task.publish_mode == "manual" and sync.status == "ready"):
+        if task.status != "manual" or not sync or sync.status not in {"ready", "cover_pending"}:
             raise HTTPException(409, "这条任务没有待手动发表的页面")
         tags = task.tags if task.tags is not None else batch_media_record(db, task.batch_id).get("tags", [])
         description = task.description
@@ -1460,7 +1657,7 @@ def edit_draft_copy(task_id: str, body: DraftCopyEdit):
                 raise HTTPException(404, "找不到发布任务")
         sync = db.get(PlatformSync, task_id)
         manual_copy = task.publish_mode == "manual" and (not sync or sync.status in {"ready", "cover_pending", "failed", "copy_changed"})
-        failed_automatic = task.publish_mode == "automatic" and sync and sync.status in {"cover_pending", "failed", "copy_changed"}
+        failed_automatic = task.publish_mode == "automatic" and sync and sync.status in {"ready", "cover_pending", "failed", "copy_changed"}
         if task.status != "manual" or task.platform_work_id or not (manual_copy or failed_automatic):
             raise HTTPException(409, "只能修改未提交且未在同步的发布任务。结果待核实的任务请先检查平台。")
         if (task.title, task.description, task.native_schedule_at) != (
@@ -1471,7 +1668,7 @@ def edit_draft_copy(task_id: str, body: DraftCopyEdit):
         if task.native_schedule_at:
             if body.scheduled_at is None:
                 raise HTTPException(422, "请选择新的预约时间")
-            if issue := native_schedule_issue(task.platform, body.scheduled_at):
+            if issue := native_schedule_issue(task.platform, body.scheduled_at, before_upload=True):
                 raise HTTPException(422, issue)
             new_schedule = body.scheduled_at.astimezone(timezone.utc).isoformat()
         elif body.scheduled_at is not None:
@@ -1490,7 +1687,7 @@ def edit_draft_copy(task_id: str, body: DraftCopyEdit):
                 PlatformSync.task_id == task_id, PlatformSync.attempt_id == sync.attempt_id,
                 PlatformSync.status == sync.status, PlatformSync.updated_at == sync.updated_at,
             ).values(
-                status="copy_changed", message="任务已修改，重新同步后才会提交平台预约。" if new_schedule
+                status="copy_changed", message="任务已修改，请重新同步预约时间。" if new_schedule
                 else "文案已修改，请重新同步到平台发布页。",
                 updated_at=datetime.now(timezone.utc).isoformat(),
             ))

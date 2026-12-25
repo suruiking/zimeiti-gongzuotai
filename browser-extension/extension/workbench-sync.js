@@ -1,9 +1,10 @@
-import { publishDouyinVideo } from "./douyin-publish.js";
+import { prepareDouyinSchedule, publishDouyinVideo } from "./douyin-publish.js";
 import { readPublication } from "./publication.js";
-import { publishPlatformVideo } from "./platform-video-publish.js";
+import { prepareBilibiliDeclaration, preparePlatformSchedule, publishPlatformVideo } from "./platform-video-publish.js";
 import { rememberOfficialEditor } from "./official-editor.js";
 import { appendTagsToDescription } from "./shared/payload.js";
 import { pauseCreatorReads, runBackgroundCreatorRead } from "./creator-read-queue.js";
+import { prepareBilibiliCreatorTab, withTabEditRetry } from "./workbench-accounts.js";
 
 const ORIGINS = new Set(["http://127.0.0.1:8000", "http://127.0.0.1:5173"]);
 const CHUNK_BYTES = 1024 * 1024;
@@ -19,6 +20,34 @@ const ADAPTERS = new Map([
 ]);
 export const automaticPublishPlatforms = ["douyin", "wechat", "xiaohongshu", "bilibili"];
 const active = new Map();
+// Uploads can overlap. Canvas editors and native pickers need their tab
+// to remain active until the editor has saved and verified its changes.
+let editorQueue = Promise.resolve();
+
+async function enterEditor(session) {
+  if (!session.editorTurn) {
+    const previous = editorQueue;
+    const finished = new Promise(resolve => { session.releaseEditor = resolve; });
+    editorQueue = previous.then(() => finished);
+    session.editorTurn = previous;
+    await reportProgress(session, "正在等待其他平台完成封面和表单设置");
+  }
+  let timeout;
+  try {
+    await Promise.race([session.editorTurn, new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error("其他平台仍在编辑，请稍后重新同步此账号。")), 180000);
+    })]);
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (session.closed) throw new Error("同步任务已结束");
+  await withTabEditRetry(() => chrome.tabs.update(session.tabId, { active: true }));
+}
+function releaseEditor(session) {
+  session.releaseEditor?.();
+  session.releaseEditor = null;
+  session.editorTurn = null;
+}
 const activeReadbacks = new Map();
 
 export function hasWorkbenchSync() {
@@ -43,9 +72,9 @@ export async function startWorkbenchSync(taskId, sender, runAdapter, platform = 
     throw new Error("已有平台正在同步，请等它完成后再试");
   }
   const endpoint = `${origin}/api/tasks/${taskId}/extension-sync`;
-  const session = { origin, endpoint, taskId, tabId: null, frameId: null };
+  const session = { origin, endpoint, taskId, tabId: null, frameId: null, startedAt: new Date().toISOString() };
   active.set(platform, session);
-  const resumeReads = pauseCreatorReads();
+  const resumeReads = pauseCreatorReads(platform);
   try {
     const { "workbench.accountProfile": profile = "" } = await chrome.storage.local.get("workbench.accountProfile");
     session.profile = profile;
@@ -62,8 +91,11 @@ export async function startWorkbenchSync(taskId, sender, runAdapter, platform = 
         "X-Zolytech-Douyin-Dual-Cover": "1",
         "X-Zolytech-Douyin-Schedule": "1",
         "X-Zolytech-Native-Schedule": automaticPublishPlatforms.join(","),
+        "X-Zolytech-Manual-Schedule": "1",
+        "X-Zolytech-Bilibili-Manual-Declaration": "1",
         "X-Zolytech-Platform-Covers": "1",
         "X-Zolytech-Wechat-Cover-Target": "1",
+        "X-Zolytech-Wechat-Cover-Verify": "1",
       },
       redirect: "error", signal: AbortSignal.timeout(10000),
     });
@@ -82,12 +114,19 @@ export async function startWorkbenchSync(taskId, sender, runAdapter, platform = 
       coverOrientation: data.cover_orientation,
       coverTarget: data.cover_target,
       nativeScheduleAt: data.native_schedule_at,
+      bilibiliDeclaration: data.bilibili_declaration,
       publishDescription: data.platform === "bilibili" ? data.description : appendTagsToDescription(data.description, tags),
       video, workbenchAttempt: data.attempt_id, trackUpload: true,
       publishPlatform: data.platform,
+      boundAccountId: automaticPublishPlatforms.includes(data.platform) ? data.publish_account_id : "",
       publishAccountId: data.publish_mode === "automatic" ? data.publish_account_id : "",
     };
-    void finishSync(session, task, runAdapter).finally(() => { active.delete(platform); resumeReads(); });
+    void finishSync(session, task, runAdapter).finally(() => {
+      session.closed = true;
+      releaseEditor(session);
+      active.delete(platform);
+      resumeReads();
+    });
     return { ok: true };
   } catch (error) {
     active.delete(platform);
@@ -105,12 +144,17 @@ async function finishSync(session, task, runAdapter) {
       throw new Error("该平台请在官网手动确认发布");
     }
     if (!platformId) throw new Error("当前扩展不支持此平台");
+    if (platformId === "bilibili") await prepareBilibiliCreatorTab();
     const outcome = await runAdapter(task, platformId, {
       setTarget: (tabId, frameId) => Object.assign(session, { tabId, frameId }),
       hasStartedUpload: () => Boolean(session.uploadStarted),
       onLogin: (waiting, message) => reportProgress(session, message, waiting ? "waiting_login" : "syncing"),
-      onStatus: ({ status, message }) => status === "opening" ? reportProgress(session, message) : undefined,
+      onStatus: ({ status, message }) => ["opening", "uploading"].includes(status) ? reportProgress(session, message) : undefined,
     });
+    if (task.nativeScheduleAt && !outcome.uploadPending && !session.editorTurn &&
+        ["wechat", "xiaohongshu"].includes(session.data.platform)) {
+      await enterEditor(session);
+    }
     result = { status: "ready", message: outcome.message || "已填好，待确认发表。" };
     const linked = new Set(outcome.topicResults?.filter(item => item.linked).map(item => item.tag) ?? []);
     const topicPlatform = { xiaohongshu: "小红书", douyin: "抖音" }[session.data.platform];
@@ -118,12 +162,15 @@ async function finishSync(session, task, runAdapter) {
     const linkedTopics = task.tags.filter(tag => linked.has(tag));
     if (linkedTopics.length) topicSummary += ` 已关联：${linkedTopics.map(tag => "#" + tag).join("、")}。`;
     if (pendingTopics.length) topicSummary += ` 待选择：${pendingTopics.map(tag => "#" + tag).join("、")}。`;
-    if (session.data.publish_mode === "manual" || task.cover) {
+    if (session.data.publish_mode === "manual" || task.cover || automaticPublishPlatforms.includes(session.data.platform)) {
       await rememberOfficialEditor(session.origin, session.taskId, session.data.attempt_id, session.tabId,
         session.frameId, session.data.platform).catch(() => {});
     }
     const incompletePair = task.secondaryCover && (!outcome.coverProof || !outcome.secondaryCoverProof);
-    if (incompletePair || task.cover && (platformId === "xiaohongshu" ? outcome.coverVerified !== true : task.publishAccountId && !outcome.coverProof)) {
+    if (outcome.uploadPending) {
+      result = { status: "cover_pending", message: outcome.message };
+    } else if (incompletePair || task.cover && (platformId === "xiaohongshu" ? outcome.coverVerified !== true :
+        automaticPublishPlatforms.includes(session.data.platform) && !outcome.coverProof)) {
       result = { status: "cover_pending", message: "封面待确认。请打开原发布页核对实际封面。" };
     } else if (pendingTopics.length) {
       result.message = `请在${topicPlatform}发布页核对待选择的话题后手动发表。`;
@@ -149,15 +196,37 @@ async function finishSync(session, task, runAdapter) {
     if (outcome.warnings?.length && (pendingTopics.length || ["ready", "cover_pending"].includes(result.status))) {
       result.message += ` ${outcome.warnings.join("；")}`;
     }
-    if (task.nativeScheduleAt && result.status === "cover_pending") {
-      result.message += " 平台预约尚未提交，请核对封面及预约时间。";
-    } else if (task.nativeScheduleAt && result.status === "ready") {
-      result = { status: "failed", message: `平台预约未提交。${result.message}` };
+    if (!result.platformRejected && task.nativeScheduleAt && ["ready", "cover_pending"].includes(result.status)) {
+      const manual = session.data.publish_mode === "manual";
+      if (outcome.uploadPending) {
+        result.message += " 请在上传完成后核对预约时间。";
+      } else if (manual || pendingTopics.length || result.status === "cover_pending") {
+        let scheduleError = "";
+        const prepared = await (platformId === "douyin"
+          ? prepareDouyinSchedule(session.tabId, task.nativeScheduleAt)
+          : preparePlatformSchedule(session.tabId, session.frameId, session.data.platform, task.nativeScheduleAt))
+          .catch(error => {
+            scheduleError = error.message;
+            return false;
+          });
+        if (manual && prepared && result.status === "ready" && !pendingTopics.length) {
+          result.message = "视频和预约时间已填好，请打开原发布页核对并提交预约。";
+        } else {
+          result.message += prepared ? " 请在原发布页核对后提交预约。" : " 预约时间未填好。" + (scheduleError || "请在原发布页设置预约时间后再提交。");
+        }
+      } else {
+        result.message = `平台预约待确认。${result.message}`;
+      }
     }
+    if (session.data.publish_mode === "manual" && platformId === "bilibili" && task.bilibiliDeclaration) {
+      const saved = await prepareBilibiliDeclaration(session.tabId, session.frameId, task.bilibiliDeclaration).catch(() => false);
+      result.message += saved ? " B 站创作声明已填好。" : " B 站创作声明未填好，请在原投稿页核对。";
+    }
+    if (outcome.formIssue && result.status === "ready") result.message += " " + outcome.formIssue;
   } catch (error) {
     result = session.dispatchArmed
       ? { status: "uncertain", message: "发布页发生变化，未能确认结果。请先查看平台作品管理。" }
-      : { status: "failed", message: String(error.message || error) };
+      : { status: error.beforeUpload && !session.uploadStarted ? "launch_failed" : "failed", message: String(error.message || error) };
   }
   result.message += topicSummary;
   for (let index = 0; index < 3; index += 1) {
@@ -178,6 +247,17 @@ function reportProgress(session, message, status = "syncing") {
 
 export async function reportWorkbenchProgress(attemptId, patch, sender) {
   const session = checkWorkbenchTarget(attemptId, sender);
+  if (patch?.enterEditor === true) await enterEditor(session);
+  if ((patch?.videoAccepted || patch?.handoffWaiting) && session.data.platform === "wechat" && session.uploadStarted) {
+    releaseEditor(session);
+  }
+  if (patch?.resumePreview && session.data.platform === "wechat" && session.uploadStarted &&
+      !session.previewResumed && ![...active.values()].some(item => item.editorTurn)) {
+    // A backgrounded player may defer loading its metadata. Resume once
+    // after competing editors finish, without reassigning the file.
+    const tab = await withTabEditRetry(() => chrome.tabs.update(session.tabId, { active: true })).catch(() => null);
+    session.previewResumed = Boolean(tab);
+  }
   if ((patch?.status === "uploading" || patch?.status === "filling") && typeof patch.message === "string") {
     await reportProgress(session, patch.message);
   }
@@ -196,8 +276,7 @@ async function saveSyncStatus(session, { status, message, work_id }) {
 async function checkPublishStatus(endpoint, profile, background, windowId) {
   const key = profile + "|" + endpoint;
   if (activeReadbacks.has(key)) return activeReadbacks.get(key);
-  const read = () => readAndSavePublication(endpoint, profile, background, windowId);
-  const pending = runBackgroundCreatorRead(read, background ? 1 : 2);
+  const pending = readAndSavePublication(endpoint, profile, background, windowId);
   activeReadbacks.set(key, pending);
   try {
     return await pending;
@@ -218,7 +297,8 @@ async function readAndSavePublication(endpoint, profile, background, windowId) {
   }).catch(() => {});
   let observation;
   try {
-    observation = await readPublication(task, background, windowId);
+    observation = await runBackgroundCreatorRead(
+      () => readPublication(task, background, windowId), background ? 1 : 2, task.platform);
   } catch (error) {
     await reportNote(error.message || "官网作品状态读取失败");
     throw error;
@@ -236,7 +316,7 @@ async function readAndSavePublication(endpoint, profile, background, windowId) {
       throw new Error(message);
     }
   } else if (observation?.note) {
-    await reportNote(observation.note, true);
+    await reportNote(observation.note, observation.completed === true);
   }
   return { ok: true, pending: !status, review: status === "review" };
 }
@@ -292,7 +372,7 @@ export async function getWorkbenchCoverPreview(attemptId, address, sender) {
 export function coverPreviewUrl(platform, address) {
   const hosts = {
     xiaohongshu: ["xhscdn.com"], douyin: ["douyinpic.com", "byteimg.com", "douyincdn.com", "douyinstatic.com", "p0-creator-media-private.douyin.com"],
-    bilibili: ["hdslb.com"], wechat: ["finder.video.qq.com", "qpic.cn"],
+    bilibili: ["hdslb.com", "archive.biliimg.com"], wechat: ["finder.video.qq.com", "qpic.cn"],
   }[platform];
   const url = new URL(address);
   if (!hosts?.some(host => url.hostname === host || url.hostname.endsWith("." + host)) ||

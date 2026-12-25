@@ -23,32 +23,34 @@ type Asset = { id: string; filename: string; size: number }
 type Cover = Asset & { type: 'image/jpeg' | 'image/png' }
 const coverOrientations = { landscape: '横版 4:3', portrait: '竖版 3:4', widescreen: '宽屏 16:9' } as const
 const platformCoverOptions: Record<string, CoverOrientation[]> = {
-  douyin: ['landscape', 'portrait'], xiaohongshu: ['portrait', 'landscape'], bilibili: ['landscape', 'widescreen'],
+  douyin: ['landscape', 'portrait'], xiaohongshu: ['portrait', 'landscape'], bilibili: ['widescreen'],
   wechat: ['portrait', 'landscape'], youtube: [], instagram: [], x: [],
 }
 type WechatCoverTarget = 'wechat_profile' | 'wechat_share'
 const nativeSchedulePlatforms = new Set(['douyin', 'xiaohongshu', 'bilibili', 'wechat'])
-type Platform = { id: string; name: string; studio: string; supports_sync: boolean }
+type ScheduleRule = { min_minutes: number; max_days: number | null; step_minutes: number }
+type Platform = { id: string; name: string; studio: string; supports_sync: boolean; schedule?: ScheduleRule }
 type Copy = { title: string; description: string }
-type PlatformSync = { status: 'scheduled' | 'cancelled' | 'queued' | 'syncing' | 'waiting_login' | 'ready' | 'cover_pending' | 'failed' | 'copy_changed' | 'submitting' | 'submitted' | 'uncertain' | 'retry_check' | 'retry_confirm'; message: string; attempt_id?: string }
-type Task = Copy & { tags?: string[]; cover?: Cover; id: string; platform: string; account_id?: string; account_label?: string; status: string; url: string;
+type PlatformSync = { status: 'scheduled' | 'cancelled' | 'queued' | 'syncing' | 'waiting_login' | 'ready' | 'cover_pending' | 'failed' | 'launch_failed' | 'copy_changed' | 'submitting' | 'submitted' | 'uncertain' | 'retry_check' | 'retry_confirm'; message: string; attempt_id?: string; updated_at?: string }
+type Task = Copy & { tags?: string[]; cover?: Cover; secondary_cover?: Cover; cover_orientation?: CoverOrientation; id: string; platform: string; account_id?: string; account_label?: string; status: string; url: string;
   publish_mode?: 'automatic'; platform_work_id?: string; native_schedule_at?: string; platform_sync?: PlatformSync }
 type AccountStatus = 'unknown' | 'no_tab' | 'unrecognized' | 'checking' | 'needs_login' | 'logged_in' | 'last_logged_in'
-type AccountLoginState = AccountStatus | 'wrong_account'
-type SavedAccount = { id: string; platform: string; label: string; external_id: string; id_source: string; nickname?: string; avatar_url?: string }
+type AccountLoginState = AccountStatus | 'wrong_account' | 'duplicate_account'
+type SavedAccount = { id: string; platform: string; label: string; external_id: string; id_source: string; nickname?: string; avatar_url?: string; identity_conflict?: boolean }
 type RecentVideo = { title: string; published_at: string; views: number | null; likes: number | null; comments: number | null; shares: number | null; period?: string; source?: 'wechat_studio' | 'wechat_single_video' }
 type VideoSnapshot = Omit<RecentVideo, 'source'> & { id: string; observed_at: string; source: 'wechat_single_video' | 'wechat_studio' | 'manual' }
 type ExtensionResult = {
   ok: boolean; error?: string; platforms?: string[]; protocol?: number
-  accountStatus?: boolean; accountProfiles?: boolean; profile?: string; egoBound?: boolean
+  accountStatus?: boolean; accountProfiles?: boolean; profile?: string; egoBound?: boolean; queueOrigin?: string
   accounts?: Record<string, AccountStatus>; identities?: Record<string, string>
   profiles?: Record<string, { id: string; nickname?: string; avatar_url?: string }>
   autoPublish?: boolean; autoPublishPlatforms?: string[]; parallelSync?: boolean; pending?: boolean
-  officialEditor?: boolean; matchedByCopy?: boolean; creatorMetrics?: boolean; mediaSync?: boolean; manualReadback?: boolean; extensionVersion?: string
+  officialEditor?: boolean; matchedByCopy?: boolean; creatorMetrics?: boolean; mediaSync?: boolean; manualReadback?: boolean; extensionVersion?: string; bilibiliManualDeclaration?: boolean; publishRevision?: number
 }
 const WORKBENCH_PROTOCOL = 2
+const PUBLISH_WORKER_REVISION = 7
 type Batch = { id: string; asset: Asset; cover?: Cover; cover_orientation?: CoverOrientation; tags?: string[]; created_at: string; tasks: Task[]; local_sync_profile?: string;
-  schedule?: { at: string; status: 'pending' | 'dispatched' | 'cancelled' } }
+  schedule?: { at: string; status: 'pending' | 'dispatched' | 'cancelled' }; skipped_accounts?: { account_id: string; issues: string[] }[] }
 type Editor = { asset: Asset | null; cover: Cover | null; coverOrientation: CoverOrientation | null;
   covers: Partial<Record<CoverOrientation, Cover>>; coverByPlatform: Partial<Record<string, CoverOrientation | 'default'>>;
   timing: 'now' | 'later'; publishAt: string;
@@ -59,13 +61,13 @@ type PublishCheck = { account_id: string; issues: string[]; automatic_issues: st
 type Page = 'compose' | 'records' | 'data' | 'leads' | 'lead-center' | 'accounts' | 'ai-settings' | 'inbox' | 'customer-service'
 
 const statuses = { manual: '待人工发布', submitted: '已提交', review: '审核中', published: '已发布', deleted: '平台已删除', failed: '失败', uncertain: '待核实' }
-const syncStatuses = { scheduled: '等待定时发布', cancelled: '定时已取消', queued: '排队中', syncing: '同步中', waiting_login: '等待登录', ready: '已填好，待确认', failed: '同步遇到问题',
+const syncStatuses = { scheduled: '等待定时发布', cancelled: '定时已取消', queued: '排队中', syncing: '同步中', waiting_login: '等待登录', ready: '已填好，等你提交', failed: '同步遇到问题', launch_failed: '未开始同步',
   cover_pending: '封面待确认', copy_changed: '文案已修改', submitting: '正在发表', submitted: '已提交', uncertain: '待核实', retry_check: '重试前核对', retry_confirm: '待确认重试' }
 const activeSyncStatuses = new Set(['scheduled', 'queued', 'syncing', 'waiting_login', 'submitting', 'retry_check'])
 const accountLabels: Record<AccountLoginState, string> = {
   unknown: '登录未确认', checking: '检查中', needs_login: '需要登录',
   no_tab: '登录未确认', unrecognized: '登录未确认',
-  logged_in: '已登录', last_logged_in: '上次已登录', wrong_account: '账号不匹配',
+  logged_in: '已登录', last_logged_in: '上次已登录', wrong_account: '账号不匹配', duplicate_account: '账号 ID 重复',
 }
 const marks: Record<string, string> = { douyin: '抖', wechat: '视', xiaohongshu: '红', bilibili: 'B', youtube: 'YT', x: 'X', instagram: 'IG' }
 const accountIdLabels: Record<string, string> = { douyin: '抖音号', wechat: '视频号 ID', xiaohongshu: '小红书号', bilibili: 'UID', youtube: '频道 ID', x: 'X 用户名', instagram: 'Instagram 用户名' }
@@ -92,18 +94,27 @@ function availableCoverSelection(editor: Editor): CoverOrientation | null {
     ?? (editor.cover ? null : 'landscape')
 }
 
-function readDraft(): Editor {
-  try {
-    const stored = JSON.parse(localStorage.getItem('publish-draft') ?? 'null') as Editor | null
-    if (!stored) return emptyDraft()
-    stored.selected = [...new Set(stored.selected.map(id => Object.hasOwn(marks, id) ? 'default-' + id : id))]
-    const editor = { ...emptyDraft(), ...stored, coverOrientation: stored.coverOrientation ?? (stored.cover ? null : 'landscape') }
-    editor.coverOrientation = availableCoverSelection(editor)
-    return editor
-  }
-  catch { return emptyDraft() }
+function normalizeDraft(stored: Editor): Editor {
+  const selected = [...new Set(stored.selected.map(id => Object.hasOwn(marks, id) ? 'default-' + id : id))]
+  const editor = { ...emptyDraft(), ...stored, selected, coverOrientation: stored.coverOrientation ?? (stored.cover ? null : 'landscape') }
+  editor.coverOrientation = availableCoverSelection(editor)
+  return editor
 }
-const draft = reactive(readDraft())
+function readDrafts(): { editor: Editor; otherVideos: Editor[] } {
+  try {
+    const stored = JSON.parse(localStorage.getItem('publish-draft') ?? 'null') as (Editor & { otherVideos?: Editor[] }) | null
+    if (stored) {
+      const { otherVideos = [], ...editor } = stored
+      return { editor: normalizeDraft(editor), otherVideos: otherVideos.filter(item => item.asset?.id).map(normalizeDraft) }
+    }
+  } catch { /* A corrupt draft can be replaced by a new one. */ }
+  return { editor: emptyDraft(), otherVideos: [] }
+}
+const recoveredDrafts = readDrafts()
+const draft = reactive(recoveredDrafts.editor)
+const videoDrafts = ref(recoveredDrafts.otherVideos)
+const addVideoInput = ref<HTMLInputElement | null>(null)
+const stagedVideos = computed(() => [draft, ...videoDrafts.value].filter(item => item.asset))
 const selectedCover = computed(() => draft.coverOrientation ? draft.covers[draft.coverOrientation] : draft.cover)
 const coverLabel = computed(() => draft.coverOrientation ? coverOrientations[draft.coverOrientation] : '原封面')
 const coverVideoShape = ref<{ assetId: string; landscape: boolean }>()
@@ -121,14 +132,18 @@ function coverOptionsForPlatform(platform: string): CoverOrientation[] {
 }
 function platformCoverLabel(platform: string, orientation: CoverOrientation) {
   if (platform === 'wechat') return orientation === 'portrait' ? '个人主页 3:4' : '分享卡片 4:3'
+  if (platform === 'bilibili') return '16:9 封面（官网生成 4:3）'
   return coverOrientations[orientation]
 }
 const hasDouyinCoverPair = computed(() => Boolean(draft.covers.landscape && draft.covers.portrait))
+const hasWechatCoverPair = computed(() => Boolean(draft.covers.landscape && draft.covers.portrait && coverOptionsForPlatform('wechat').includes('landscape')))
 
 function coverChoiceForPlatform(platform: string): CoverOrientation | undefined {
   const allowed = coverOptionsForPlatform(platform)
   const saved = draft.coverByPlatform[platform]
   if (!allowed.length || saved === 'default') return undefined
+  if (platform === 'bilibili' && draft.covers.widescreen) return 'widescreen'
+  if (platform === 'wechat' && allowed.length === 1 && draft.covers.portrait) return 'portrait'
   return [saved, draft.coverOrientation ?? undefined, ...allowed, ...Object.keys(coverOrientations) as CoverOrientation[]]
     .find(key => key && draft.covers[key])
 }
@@ -179,9 +194,24 @@ async function adaptCover(source: Cover, orientation: CoverOrientation): Promise
 }
 
 async function preparePlatformCover(platform: string) {
+  if (platform === 'bilibili' && draft.coverOrientation === null && draft.cover) {
+    const cover = await adaptCover(draft.cover, 'widescreen')
+    return { cover_id: cover.id, cover_orientation: 'widescreen' as const }
+  }
   if (platform === 'douyin' && draft.covers.landscape && draft.covers.portrait) {
     return { cover_id: draft.covers.landscape.id, cover_orientation: 'landscape' as const,
       secondary_cover_id: draft.covers.portrait.id }
+  }
+  if (platform === 'wechat') {
+    if (draft.coverByPlatform.wechat === 'default') return {}
+    if (draft.coverOrientation === null && draft.cover) {
+      const cover = await adaptCover(draft.cover, 'portrait')
+      return { cover_id: cover.id, cover_orientation: 'portrait' as const, cover_target: 'wechat_profile' as const }
+    }
+    if (hasWechatCoverPair.value) {
+      return { cover_id: draft.covers.portrait!.id, cover_orientation: 'portrait' as const,
+        cover_target: 'wechat_profile' as const, secondary_cover_id: draft.covers.landscape!.id }
+    }
   }
   const choice = coverChoiceForPlatform(platform)
   const source = choice && draft.covers[choice]
@@ -206,6 +236,7 @@ const failedAccountAvatars = reactive(new Set<string>())
 const accountPlatformFilter = ref('all')
 const accountRows = computed(() => platforms.value.flatMap(platform =>
   accountsForPlatform(platform.id).map(account => ({ account, platform }))))
+const publishAccountRows = computed(() => accountRows.value.filter(({ account }) => !hasAccountConflict(account)))
 const visibleAccountRows = computed(() => accountRows.value.filter(({ account, platform }) =>
   (accountPlatformFilter.value === 'all' || platform.id === accountPlatformFilter.value) &&
   [account.nickname, account.label, account.external_id, platform.name].join(' ').toLocaleLowerCase().includes(accountQuery.value.trim().toLocaleLowerCase())))
@@ -221,6 +252,7 @@ const profileOpening = ref('')
 const accountSupport = ref<'checking' | 'ready' | 'unavailable'>('checking')
 const checkingAccounts = ref(false)
 let accountsRefresh: Promise<void> | undefined
+let nextPublishAccountRefresh = 0
 const batches = ref<Batch[]>([])
 const initialPage = location.hash === '#contacts' ? 'inbox' : location.hash.slice(1)
 const page = ref<Page>(Object.hasOwn(pages, initialPage) ? initialPage as Page : 'records')
@@ -277,6 +309,12 @@ const reviewing = ref(false)
 const previewAccount = ref('')
 const publishChecks = ref<PublishCheck[]>([])
 const automaticAccounts = ref<string[]>([])
+const bilibiliTags = reactive<Record<string, string>>({})
+function needsBilibiliTag(entry: Submission['entries'][number]) {
+  return entry.platform === 'bilibili' && !(entry.tags ?? submission.value?.tags)?.length
+}
+const bilibiliDeclarations = reactive<Record<string, string>>({})
+const bilibiliDeclarationOptions = ['内容无需标注', '含AI生成内容', '含虚构演绎内容', '内容含营销信息', '个人观点，仅供参考', '内容为转载']
 const deleteDialog = ref<HTMLDialogElement>()
 const batchToDelete = ref<Batch>()
 const deletingTasks = computed(() => (recordHistory.value.find(batch => batch.id === batchToDelete.value?.id) ?? batches.value.find(batch => batch.id === batchToDelete.value?.id) ?? batchToDelete.value)?.tasks ?? [])
@@ -296,7 +334,7 @@ const metricsManual = ref(false)
 const metricsInputs = reactive<Record<keyof Pick<RecentVideo, 'views' | 'likes' | 'comments' | 'shares'>, number | string>>({
   views: '', likes: '', comments: '', shares: '',
 })
-const latestMetrics = ref<Record<string, VideoSnapshot>>({})
+const includeHistory = ref(false)
 const dataPlatform = ref('')
 const loadingData = ref(false)
 const dataError = ref('')
@@ -308,6 +346,7 @@ const dragging = ref(false)
 const editing = ref<Record<string, { status: string; url: string }>>({})
 const copyDialog = ref<HTMLDialogElement>()
 const copyEdit = ref<{ task: Task; draft: Copy; publishAt: string }>()
+const copyScheduleRule = computed(() => platformInfo(copyEdit.value?.task.platform ?? "")?.schedule)
 const copyError = ref('')
 const recordQuery = ref('')
 const recordPlatform = ref('')
@@ -327,10 +366,26 @@ const refreshingRecords = ref(false)
 let pollId: number | undefined
 let refreshing = false
 let recordsRevision = 0
-const selected = computed(() => savedAccounts.value.filter(account => draft.selected.includes(account.id)))
+const selected = computed(() => savedAccounts.value.filter(account => draft.selected.includes(account.id) && !hasAccountConflict(account)))
+const scheduleRules = computed(() => selected.value.flatMap(account => {
+  const rule = platformInfo(account.platform)?.schedule
+  return rule ? [rule] : []
+}))
+const scheduleStep = computed(() => Math.max(1, ...scheduleRules.value.map(rule => rule.step_minutes)))
+const draftScheduleError = computed(() => draft.publishAt ? publishTimeError(draft.publishAt, scheduleRules.value) : '')
+const copyScheduleError = computed(() => copyEdit.value?.publishAt && copyScheduleRule.value
+  ? publishTimeError(copyEdit.value.publishAt, [copyScheduleRule.value]) : '')
 const supportedCoverSlots = Object.keys(coverOrientations) as CoverOrientation[]
-const visibleCoverSlots = computed(() => supportedCoverSlots.filter(orientation =>
+const bilibiliOnly = computed(() => selected.value.length > 0 && selected.value.every(account => account.platform === 'bilibili'))
+const wechatOnly = computed(() => selected.value.length > 0 && selected.value.every(account => account.platform === 'wechat'))
+const visibleCoverSlots = computed(() => bilibiliOnly.value ? platformCoverOptions.bilibili : wechatOnly.value ? supportedCoverSlots.filter(orientation => coverOptionsForPlatform('wechat').includes(orientation)) : supportedCoverSlots.filter(orientation =>
   orientation !== 'widescreen' || !!draft.covers.widescreen || selected.value.some(account => account.platform === 'bilibili') || draft.coverOrientation === 'widescreen'))
+watch([visibleCoverSlots, () => draft.coverOrientation], ([slots, orientation]) => {
+  if (orientation && !slots.includes(orientation)) {
+    draft.coverOrientation = slots.find(slot => draft.covers[slot]) ?? slots[0]
+    saveDraft()
+  }
+})
 const copy = computed(() => tab.value === 'common' ? draft.common : draft.overrides[tab.value] ?? draft.common)
 const copySources = computed(() => ({ common: draft.common, ...draft.overrides }))
 const currentTags = computed(() => tab.value === 'common' ? draft.tags : draft.tagOverrides[tab.value] ?? draft.tags)
@@ -353,13 +408,14 @@ function reviewCovers(entry?: Submission['entries'][number]) {
     label: orientation && entry ? platformCoverLabel(entry.platform, orientation) : '原封面' }]
   if (entry?.secondary_cover_id) {
     const other = orientation === 'landscape' ? 'portrait' : 'landscape'
-    covers.push({ id: entry.secondary_cover_id, orientation: other, label: coverOrientations[other] })
+    covers.push({ id: entry.secondary_cover_id, orientation: other, label: platformCoverLabel(entry.platform, other) })
   }
   return covers
 }
 const checkedEntries = computed(() => submission.value?.entries.filter(entry =>
-  publishChecks.value.some(check => check.account_id === entry.account_id && check.issues.length === 0)) ?? [])
+  publishChecks.value.some(check => check.account_id === entry.account_id) && !checkIssues(entry.account_id).length) ?? [])
 const automaticCount = computed(() => checkedEntries.value.filter(entry => automaticAccounts.value.includes(entry.account_id)).length)
+const reviewSkippedCount = computed(() => (submission.value?.entries.length ?? 0) - checkedEntries.value.length)
 const statusEntries = Object.entries(statuses)
 const recordViews = [
   { id: 'all', label: '全部任务' },
@@ -411,12 +467,88 @@ function needsManualRegistration(task: Task) {
     !savedAccounts.value.some(account => account.id === task.account_id && account.platform === task.platform && !!account.external_id))
 }
 
+// Repeated progress heartbeats should not reset the time shown for the same step.
+const wechatSteps = new Map<string, { step: string; since: number }>()
+function wechatStep(task: Task) {
+  if (task.platform !== 'wechat' || task.platform_sync?.status !== 'syncing') return ''
+  const note = task.platform_sync.message
+  if (/确认官网已接收视频文件|等待官网显示上传进度/.test(note)) return '等待平台接收视频'
+  if (/等待视频上传完成|等待上传或转码完成/.test(note)) return '等待上传或转码完成'
+  if (note.includes('等待原视频预览加载')) return '等待视频预览加载'
+  return ''
+}
+
+watch(recordHistory, batches => {
+  const active = new Set<string>()
+  for (const task of batches.flatMap(batch => batch.tasks)) {
+    const step = wechatStep(task)
+    if (!step) continue
+    active.add(task.id)
+    if (wechatSteps.get(task.id)?.step !== step) {
+      wechatSteps.set(task.id, { step, since: Date.parse(task.platform_sync?.updated_at ?? '') || Date.now() })
+    }
+  }
+  for (const id of wechatSteps.keys()) if (!active.has(id)) wechatSteps.delete(id)
+})
+
+function progressNote(task: Task) {
+  const sync = task.platform_sync
+  if (!sync) return ''
+  const waiting = wechatSteps.get(task.id)
+  if (waiting && wechatStep(task) === waiting.step) {
+    const seconds = Math.max(0, Math.floor((Date.now() - waiting.since) / 1000))
+    const elapsed = seconds < 60 ? seconds + ' 秒' : Math.floor(seconds / 60) + ' 分 ' + seconds % 60 + ' 秒'
+    return waiting.step + '，已等待 ' + elapsed + '。请保留视频号发布页，工作台会自动继续。'
+  }
+  const planned = Date.parse(task.native_schedule_at ?? '') || 0
+  const now = Date.now()
+  const recent = Math.max(planned, Date.parse(sync.updated_at ?? '') || 0) >= now - 7 * 86400000
+  const detail = sync.message.split('｜作品回查：')[1]
+  if (task.status === 'submitted' && planned && planned <= now && sync.status === 'submitted') {
+    return (recent ? '已到预约时间，工作台将自动核对是否公开。' : '已到预约时间，请回查作品状态。') +
+      (detail ? '上次核对结果为「' + detail + '」' : '暂未核实公开，请勿重复提交。')
+  }
+  if (task.status === 'uncertain' && sync.status === 'uncertain' && recent) {
+    const note = sync.message.replace('未读到平台确认，请先在平台作品管理核对结果。', '暂未收到平台确认。')
+    return [note, /请勿重复/.test(note) ? '工作台会自动回查作品。' : '工作台会自动回查作品，请勿重复提交。'].join(' ')
+  }
+  return sync.message
+}
+
 function recordState(task: Task) {
   if (task.platform_sync?.status === 'retry_check' || task.platform_sync?.status === 'retry_confirm') return { state: task.platform_sync.status, label: syncStatuses[task.platform_sync.status] }
   if (canCheckPublication(task) && task.native_schedule_at && task.status === 'submitted' && Date.parse(task.native_schedule_at) <= Date.now()) return { state: 'submitted', label: '已到预约时间，待核实' }
-  if (task.native_schedule_at && task.status === 'submitted') return { state: 'submitted', label: `${syncPlatformName(task.platform)}已预约` }
+  if (task.native_schedule_at && task.status === 'submitted' && task.platform_sync?.status === 'submitted') {
+    return { state: 'submitted', label: '平台已确认预约' }
+  }
+  if (task.status === 'submitted' && task.platform_sync?.status === 'submitted') {
+    return { state: 'submitted', label: '平台已接收' }
+  }
   if (task.status === 'manual' && task.platform_sync) {
     const state = task.platform_sync.status
+    const message = task.platform_sync.message.split('｜作品回查')[0]
+    if (state === 'ready' && /封面需手动设置|封面可能需要手动确认|平台未确认封面/.test(message)) {
+      return { state: 'cover_pending', label: '封面待确认' }
+    }
+    if (state === 'ready' && /未确认视频上传完成|没有确认本次视频/.test(message)) {
+      return { state: 'failed', label: '上传待确认' }
+    }
+    if (state === 'ready' && /创作声明未填好|未保存本次选定的创作声明/.test(message)) {
+      return { state: 'failed', label: '创作声明待确认' }
+    }
+    if (state === 'ready' && /B 站投稿待确认|平台要求核对发布时间/.test(message)) {
+      return { state: 'failed', label: '投稿项待确认' }
+    }
+    if (state === 'ready' && /平台预约待确认|预约时间未填好|未保存预约时间/.test(message)) {
+      return { state: 'failed', label: '预约待确认' }
+    }
+    if (state === 'ready' && task.platform_sync.message.startsWith('B 站未受理投稿：')) {
+      return { state: 'failed', label: '平台未受理' }
+    }
+    if (state === 'cover_pending' && task.platform_sync.message.startsWith('视频号上传或转码尚未完成')) {
+      return { state, label: '上传或转码待确认' }
+    }
+    if (state === 'ready' && task.native_schedule_at) return { state, label: '已填好，等你提交预约' }
     if (state === 'copy_changed' && task.native_schedule_at) return { state, label: '已修改，待同步' }
     return { state, label: syncStatuses[state] }
   }
@@ -437,18 +569,15 @@ const profileAccount = computed(() => savedAccounts.value.find(account => accoun
 const syncPlatformName = (id: string) => id === 'wechat' ? '视频号' : platformInfo(id)?.name ?? id
 const metricLabels = { views: '播放', likes: '喜欢', comments: '评论', shares: '转发' } as const
 const metricNames = Object.keys(metricLabels) as (keyof typeof metricLabels)[]
-const publishedWorks = computed(() => batches.value.flatMap(batch => batch.tasks
-  .filter(task => task.status === 'published' && (!dataPlatform.value || task.platform === dataPlatform.value))
-  .map(task => ({ ...task, assetId: batch.asset.id, coverId: task.cover?.id ?? batch.cover?.id }))))
 function metricSource(snapshot: VideoSnapshot | CollectedWork) {
-  if (!('source' in snapshot)) return '平台自动采集'
+  if (!('source' in snapshot)) return isCurrentReading(snapshot) ? '平台自动采集' : '历史快照'
   if (snapshot.source === 'manual') return '手动录入'
   if (snapshot.source === 'wechat_single_video') return `单篇视频 · ${snapshot.period || '范围以后台为准'}`
   return '视频号助手 · 最近视频'
 }
 
 type CollectedWork = Pick<VideoSnapshot, 'id' | 'title' | 'views' | 'likes' | 'comments' | 'shares' | 'observed_at' | 'published_at'> &
-  { platform: string; work_id: string; account_label: string; url: string; cover_url?: string }
+  { platform: string; work_id: string; account_id: string; account_label: string; url: string; cover_url?: string }
 type CollectorAccount = { id: string; platform: string; label: string; status: string; count: number; checked_at: string }
 type OperationsOverview = {
   start_date: string; end_date: string; new_views: number | null; views_days: number;
@@ -479,28 +608,55 @@ function platformWorkKey(task: Task) {
   } catch { /* A manually registered task can have no public URL. */ }
   return ''
 }
-const collectedByWork = computed(() => new Map(collected.value.works.map(work => [work.platform + '/' + work.work_id, work])))
+const collectedByWork = computed(() => new Map(collected.value.works.map(work => [
+  work.account_id + '/' + work.platform + '/' + work.work_id, work,
+])))
 function collectedSnapshot(task: Task) {
-  return collectedByWork.value.get(platformWorkKey(task))
+  return collectedByWork.value.get(task.account_id + '/' + platformWorkKey(task))
 }
-const publishedWorkRows = computed(() => publishedWorks.value.map(task => {
-  const collected = collectedSnapshot(task)
-  return {
-    task,
-    snapshot: collected ?? latestMetrics.value[task.id],
-    videoUrl: collected?.url || task.url,
-  }
-}))
-const importedWorkRows = computed(() => {
-  const linked = new Set(publishedWorkRows.value.flatMap(row => row.snapshot && 'work_id' in row.snapshot ? [row.snapshot.id] : []))
-  return collected.value.works.filter(work => (!dataPlatform.value || work.platform === dataPlatform.value) && !linked.has(work.id))
+const checkedByAccount = computed(() => new Map(collected.value.accounts.map(a => [a.id, a.checked_at])))
+function isCurrentReading(work: CollectedWork) {
+  return work.observed_at === checkedByAccount.value.get(work.account_id)
+}
+function cumulativeSnapshot(task: Task) {
+  const source = collectedSnapshot(task)
+  const saved = boardMetrics.value[task.id]
+  if (saved && (!source || Date.parse(saved.observed_at) > Date.parse(source.observed_at))) return saved
+  return source
+}
+
+// Both views consume this projection. Only platform IDs can link a publication to a collector row.
+const workData = computed(() => {
+  const linked = new Set<string>()
+  const tasks = batches.value.flatMap(batch => batch.tasks.filter(work => work.status === 'published').map(work => {
+    const source = collectedSnapshot(work)
+    const snapshot = includeHistory.value ? cumulativeSnapshot(work) : source
+    const duplicate = !!source && linked.has(source.id)
+    if (source) linked.add(source.id)
+    const task = { ...work, title: source?.title || work.title, account_label: source?.account_label || work.account_label,
+      assetId: batch.asset.id, coverId: work.cover?.id ?? batch.cover?.id }
+    return { task, snapshot, batch, source, duplicate, videoUrl: source?.url || task.url }
+  })).filter(row => !row.duplicate && (includeHistory.value ||
+    (row.snapshot && 'work_id' in row.snapshot && isCurrentReading(row.snapshot))))
+  const imported = collected.value.works.filter(work => !linked.has(work.id) && (includeHistory.value || isCurrentReading(work)))
     .sort((a, b) => (b.published_at || b.observed_at).localeCompare(a.published_at || a.observed_at))
+  return { tasks, imported }
 })
+const publishedWorkRows = computed(() => workData.value.tasks.filter(({task}) => !dataPlatform.value || task.platform === dataPlatform.value))
+const importedWorkRows = computed(() => workData.value.imported.filter(work => !dataPlatform.value || work.platform === dataPlatform.value))
 const worksTotal = computed(() => publishedWorkRows.value.length + importedWorkRows.value.length)
+const visibleReadings = computed(() => [
+  ...publishedWorkRows.value.flatMap(row => row.snapshot ?? []), ...importedWorkRows.value,
+])
+const workTotals = computed(() => metricNames.map(key => {
+  const values = visibleReadings.value.flatMap(row => row[key] ?? [])
+  return { key, count: values.length, value: values.length ? values.reduce((a,b) => a+b, 0).toLocaleString('zh-CN') : '—' }
+}))
+const lastObserved = computed(() => visibleReadings.value.map(row => row.observed_at).sort().at(-1))
 const showWorkActions = computed(() => importedWorkRows.value.length > 0 || publishedWorkRows.value.some(({ task, snapshot, videoUrl }) =>
   videoUrl || task.platform === 'wechat' || !snapshot))
 const metricsCurrent = computed(() => metricsTask.value
-  ? collectedSnapshot(metricsTask.value) ?? metricsHistory.value[0]
+  ? (includeHistory.value ? cumulativeSnapshot(metricsTask.value) : collectedSnapshot(metricsTask.value)) ?? metricsHistory.value[0]
   : undefined)
 const earlierMetrics = computed(() => metricsHistory.value.filter(snapshot => snapshot.id !== metricsCurrent.value?.id))
 
@@ -514,46 +670,74 @@ function missingWorkMetrics(task: Task) {
   return '待采集'
 }
 const dashboardEntries = computed(() => {
-  const linked = new Set<string>()
-  const tasks = batches.value.flatMap(batch => batch.tasks.map(work => {
+  const pending = batches.value.flatMap(batch => batch.tasks.filter(work => work.status !== 'published').map(work => {
     const state = recordState(work)
-    const source = state.state === 'published' ? collectedSnapshot(work) : undefined
-    const duplicate = !!source && linked.has(source.id)
-    if (source) linked.add(source.id)
-    const scheduledAt = !['published', 'deleted', 'cancelled', 'failed'].includes(state.state)
+    const scheduledAt = !['deleted', 'cancelled', 'failed'].includes(state.state)
       ? work.native_schedule_at || (batch.schedule?.status === 'pending' ? batch.schedule.at : undefined) : undefined
-    return { work, batchId: batch.id, assetId: batch.asset.id, coverId: work.cover?.id ?? batch.cover?.id, coverUrl: source?.cover_url, date: batch.created_at,
-      publishedAt: source?.published_at, scheduledAt,
-      confirmedSchedule: work.status === 'submitted' && work.platform_sync?.status === 'submitted' ? work.native_schedule_at : undefined,
-      state: state.state,
-      status: state.label, metricsId: source?.id ?? work.id, duplicate }
-  })).filter(entry => !entry.duplicate)
-  const imported = collected.value.works.filter(work => !linked.has(work.id)).map(work => ({
+    return { work, batchId: batch.id, assetId: batch.asset.id, coverId: work.cover?.id ?? batch.cover?.id, date: batch.created_at,
+      scheduledAt, confirmedSchedule: work.status === 'submitted' && work.platform_sync?.status === 'submitted' ? work.native_schedule_at : undefined,
+      state: state.state, status: state.label, metricsId: work.id }
+  }))
+  const tasks = workData.value.tasks.map(({task, batch, source, snapshot}) => ({
+    work: task, batchId: batch.id, assetId: task.assetId, coverId: task.coverId, coverUrl: source?.cover_url,
+    date: snapshot?.published_at || batch.created_at, publishedAt: snapshot?.published_at,
+    state: 'published', status: '已发布', metricsId: task.id,
+  }))
+  const imported = workData.value.imported.map(work => ({
     work, batchId: '', assetId: '', coverUrl: work.cover_url, date: work.published_at || work.observed_at, publishedAt: work.published_at, state: 'published', status: '由平台同步', metricsId: work.id,
   }))
-  return [...tasks, ...imported].sort((a,b) => b.date.localeCompare(a.date))
+  return [...pending, ...tasks, ...imported].sort((a,b) => b.date.localeCompare(a.date))
 })
-const allBoardMetrics = computed(() => ({
-  ...boardMetrics.value, ...Object.fromEntries(collected.value.works.map(work => [work.id, work])),
-}))
+const allBoardMetrics = computed(() => Object.fromEntries([
+  ...workData.value.tasks.flatMap(({task, snapshot}) => snapshot ? [[task.id, snapshot] as const] : []),
+  ...workData.value.imported.map(work => [work.id, work] as const),
+]))
+
+let collectionRun: { account_ids: string[]; started_at: string; blocked: string[] } | undefined
+function updateCollectionProgress() {
+  const run = collectionRun
+  if (!run) return
+  const done = collected.value.accounts.filter(a => run.account_ids.includes(a.id) &&
+    Date.parse(a.checked_at) >= Date.parse(run.started_at))
+  const total = run.account_ids.length
+  const complete = done.length === total
+  const expired = Date.now() >= fastMetricsRefreshUntil
+  const missing = done.filter(a => !['ok', 'partial', 'empty'].includes(a.status))
+  const partial = done.filter(a => a.status === 'partial').length
+  const lines = [
+    complete ? '作品采集结束' : expired ? '部分账号尚未返回' : '正在采集作品',
+    done.length + '/' + total + ' 个账号已返回',
+    '读到 ' + done.reduce((sum, a) => sum + a.count, 0) + ' 条作品',
+  ]
+  if (partial) lines.push(partial + ' 个账号仅读到部分数据')
+  if (missing.length) lines.push(missing.length + ' 个账号未读到指标，保留历史数据')
+  collectNotice.value = [lines.join(' · '), ...run.blocked].join('。')
+  if (complete || expired) {
+    collectionRun = undefined
+    collectBusy.value = false
+    fastMetricsRefreshUntil = 0
+  }
+}
 
 async function runCollector() {
   if (collectBusy.value) return
   collectBusy.value = true
-  collectNotice.value = '正在采集，各平台的数据会陆续更新。'
-  fastMetricsRefreshUntil = Date.now() + 60000
-  nextBoardRefresh = 0
+  collectNotice.value = '正在安排采集…'
   try {
-    const other = await api<{windows: number; blocked: string[]}>('/creator-metrics/open', {
-      method: 'POST',
-    })
-    collectNotice.value = other.blocked.length ? other.blocked[0] ?? '' :
-      '采集已启动。各平台的结果会陆续更新，失败时保留上次成功的数据。'
-    fastMetricsRefreshUntil = Date.now() + 60000
+    const run = await api<NonNullable<typeof collectionRun>>('/creator-metrics/open', { method: 'POST' })
+    if (!run.account_ids.length) {
+      collectNotice.value = run.blocked.join('。') || '没有可采集的账号，请先检查账号管理。'
+      collectBusy.value = false
+      return
+    }
+    collectionRun = run
+    fastMetricsRefreshUntil = Date.now() + 180000
     nextBoardRefresh = 0
+    updateCollectionProgress()
+    await loadData(true)
   } catch (error) {
     collectNotice.value = (error as Error).message
-  } finally {
+    collectionRun = undefined
     collectBusy.value = false
   }
 }
@@ -592,18 +776,22 @@ async function fetchWorkData(quiet: boolean) {
     loadingData.value = true
     dataError.value = ''
   }
-  const dashboard = dataView.value === 'dashboard' ? Promise.all([loadOverview(), loadFollowers()]) : undefined
+  const dashboard = Promise.all([loadOverview(), loadFollowers()])
   try {
-    const [{ history, imported }, metrics, totals] = await Promise.all([
+    const [{ history, imported }, totals] = await Promise.all([
       api<typeof collected.value>('/creator-metrics').then(async imported => ({ imported, history: await api<Batch[]>('/batches') })),
-      api<Record<string, VideoSnapshot>>('/work-metrics'),
       api<Record<string, VideoSnapshot>>('/work-metrics?cumulative_only=true'),
     ])
     batches.value = history
-    latestMetrics.value = metrics
+    if (activeCollected.value) activeCollected.value = imported.works.find(work => work.id === activeCollected.value?.id)
     boardMetrics.value = totals
     collected.value = imported
+    updateCollectionProgress()
   } catch (e) {
+    if (collectionRun) {
+      updateCollectionProgress()
+      collectNotice.value = '暂时无法刷新采集结果，请检查工作台服务。'
+    }
     if (!quiet) dataError.value = (e as Error).message
   } finally {
     await dashboard
@@ -612,7 +800,7 @@ async function fetchWorkData(quiet: boolean) {
 }
 
 function saveDraft() {
-  localStorage.setItem('publish-draft', JSON.stringify(draft))
+  localStorage.setItem('publish-draft', JSON.stringify({ ...draft, otherVideos: videoDrafts.value }))
 }
 
 async function api<T>(route: string, init?: RequestInit): Promise<T> {
@@ -709,7 +897,7 @@ function matchVideo(task: Task, videos: RecentVideo[], history: VideoSnapshot[])
 
 async function persistMetrics(task: Task, values: object) {
   const snapshot = await api<VideoSnapshot>(`/tasks/${task.id}/work-metrics`, json('POST', values))
-  latestMetrics.value[task.id] = snapshot
+  if (snapshot.source !== 'wechat_single_video') boardMetrics.value[task.id] = snapshot
   if (metricsTask.value?.id === task.id) {
     metricsHistory.value = [snapshot, ...metricsHistory.value].slice(0, 30)
     metricsManual.value = false
@@ -818,21 +1006,14 @@ async function reloadPublishRecords() {
   error.value = ''
   try {
     await refreshRecords()
-    const accountsToCheck = new Map<string, Task>()
-    for (const task of [...recordHistory.value, ...batches.value].flatMap(batch => batch.tasks)) {
-      if (canCheckPublication(task) && !accountsToCheck.has(syncProfileOf(task) ?? '')) {
-        accountsToCheck.set(syncProfileOf(task) ?? '', task)
-      }
-    }
-    if (accountsToCheck.size) {
-      const checks = await Promise.allSettled([...accountsToCheck.values()].map(task =>
-        api(`/tasks/${task.id}/check-publish`, { method: 'POST' })))
-      if (checks.some(check => check.status === 'fulfilled')) {
+    const due = recordHistory.value.flatMap(batch => batch.tasks).filter(task => canCheckPublication(task) &&
+      !(task.status === 'submitted' && task.native_schedule_at && Date.parse(task.native_schedule_at) > Date.now()))
+    if (due.length) {
+      const { queued } = await api<{ queued: number }>('/publish/checks', json('POST', { task_ids: due.map(task => task.id) }))
+      if (queued) {
         refreshPublishStatusUntil = Date.now() + 60000
-        feedback.value = '正在核对已填好和已提交的作品状态。'
+        feedback.value = `已安排回查 ${queued} 个平台任务。`
       }
-      const failed = checks.find(check => check.status === 'rejected')
-      if (failed?.status === 'rejected') error.value = (failed.reason as Error).message
     }
   } catch (e) {
     error.value = (e as Error).message
@@ -879,7 +1060,7 @@ async function deleteBatch() {
 
 function canOpenEditor(task: Task) {
   return task.status === 'manual' && (task.platform_sync?.status === 'cover_pending' ||
-    task.publish_mode !== 'automatic' && task.platform_sync?.status === 'ready')
+    task.platform_sync?.status === 'ready')
 }
 
 function needsEditorResync(task: Task) {
@@ -893,7 +1074,7 @@ function continuePublishing(task: Task) {
 function canEditCopy(task: Task) {
   const state = task.platform_sync?.status
   if (task.status !== 'manual' || task.platform_work_id) return false
-  return task.publish_mode === 'automatic' ? state === 'failed' || state === 'copy_changed' || state === 'cover_pending'
+  return task.publish_mode === 'automatic' ? state === 'ready' || state === 'failed' || state === 'copy_changed' || state === 'cover_pending'
     : !state || ['ready', 'cover_pending', 'failed', 'copy_changed'].includes(state)
 }
 
@@ -903,7 +1084,7 @@ function canSync(task: Task) {
   const state = task.platform_sync?.status
   if (task.account_id && nativeSchedulePlatforms.has(task.platform) && !task.platform_work_id && ['uncertain', 'retry_confirm'].includes(state ?? '')) return true
   return platformInfo(task.platform)?.supports_sync && ['manual', 'failed'].includes(task.status) &&
-    (!state || state === 'failed' || state === 'cover_pending' || state === 'copy_changed' || (state === 'queued' && !!task.account_id))
+    (!state || state === 'failed' || state === 'launch_failed' || state === 'cover_pending' || state === 'copy_changed' || (state === 'queued' && !!task.account_id))
 }
 
 async function syncPlatform(task: Task, resync = false) {
@@ -915,7 +1096,7 @@ async function syncPlatform(task: Task, resync = false) {
   feedback.value = ''
   try {
     if (task.account_id) {
-      const profile = await currentSyncProfile(task.publish_mode === 'automatic' ? [task.platform] : [])
+      const profile = await currentSyncProfile(task.publish_mode === 'automatic' ? [task.platform] : [], task.platform === 'bilibili')
       const query = new URLSearchParams()
       if (profile !== undefined) query.set('current_profile', profile)
       if (resync) query.set('resync', 'true')
@@ -940,7 +1121,7 @@ async function syncPlatform(task: Task, resync = false) {
     }
     await refreshRecords()
     feedback.value = task.publish_mode === 'automatic'
-      ? `${syncPlatformName(task.platform)}已排队，正在当前窗口核对账号和发布条件。`
+      ? `${syncPlatformName(task.platform)}已排队，请在发布记录查看同步助手的连接和上传进度。`
       : `${syncPlatformName(task.platform)}同步已排队，请在打开的官方页面核对素材和文案。`
   } catch (e) {
     error.value = (e as Error).message
@@ -1004,12 +1185,14 @@ function supportsAutomaticSync(extension: ExtensionResult | undefined, platform:
   return platforms.includes(platform)
 }
 
-async function currentSyncProfile(automaticPlatforms: string[]) {
-  const matches = (extension: ExtensionResult | undefined) => extension?.egoBound && extension.protocol === WORKBENCH_PROTOCOL &&
-    typeof extension.profile === 'string' && extension.mediaSync && automaticPlatforms.every(platform => supportsAutomaticSync(extension, platform))
+async function currentSyncProfile(automaticPlatforms: string[], needsBilibiliDeclaration = false) {
+  const matches = (extension: ExtensionResult | undefined) => extension?.egoBound && extension.queueOrigin === location.origin && extension.protocol === WORKBENCH_PROTOCOL &&
+    typeof extension.profile === 'string' && extension.mediaSync && extension.publishRevision === PUBLISH_WORKER_REVISION &&
+    (!needsBilibiliDeclaration || extension.bilibiliManualDeclaration) &&
+    automaticPlatforms.every(platform => supportsAutomaticSync(extension, platform))
   let extension = await extensionRequest('ping').catch(() => undefined)
   if (!automaticPlatforms.length) {
-    if (extension?.egoBound && extension.protocol === WORKBENCH_PROTOCOL && extension.parallelSync && extension.autoPublish && extension.mediaSync) return extension.profile
+    if (matches(extension) && extension?.parallelSync && extension.autoPublish) return extension.profile
     return
   }
   if (!matches(extension)) {
@@ -1037,7 +1220,7 @@ async function runQueuedBatch(queuedBatchId: string, queuedProfile: string, only
     let failure = ''
     try {
       extension = await extensionRequest('ping')
-      if (!extension.egoBound || extension.protocol !== WORKBENCH_PROTOCOL || extension.profile !== queuedProfile || !extension.mediaSync) {
+      if (!extension.egoBound || extension.protocol !== WORKBENCH_PROTOCOL || extension.profile !== queuedProfile || !extension.mediaSync || extension.publishRevision !== PUBLISH_WORKER_REVISION) {
         throw new Error('这个窗口未连接支持封面和话题的新版同步助手，请重新加载助手后重试。')
       }
     } catch (e) {
@@ -1104,35 +1287,77 @@ async function load() {
   }
 }
 
-async function upload(file?: File) {
-  if (!file || pending.value) return
+async function uploadVideos(files: File[], replace = false) {
+  if (!files.length || pending.value) return
   uploadError.value = ''
-  if (!file.name.toLowerCase().endsWith('.mp4') || file.size > 250 * 1024 * 1024) {
-    uploadError.value = '请选择 250 MB 以内的 MP4 视频。'
-    return
-  }
+  const problems: string[] = []
   pending.value = 'upload'
   try {
-    const form = new FormData()
-    form.append('video', file)
-    draft.asset = await api<Asset>('/assets', { method: 'POST', body: form })
-    saveDraft()
-  } catch (e) {
-    uploadError.value = (e as Error).message
+    for (const file of files) {
+      if (!file.name.toLowerCase().endsWith('.mp4') || !file.size || file.size > 250 * 1024 * 1024) {
+        problems.push(`${file.name}：请选择 250 MB 以内的有效 MP4 视频`)
+        continue
+      }
+      try {
+        const form = new FormData()
+        form.append('video', file)
+        const asset = await api<Asset>('/assets', { method: 'POST', body: form })
+        if (!draft.asset || replace) {
+          draft.asset = asset
+          replace = false
+        } else {
+          videoDrafts.value.push({
+            ...emptyDraft(), asset, selected: [...draft.selected], timing: draft.timing, publishAt: draft.publishAt,
+          })
+        }
+        saveDraft()
+      } catch (error) {
+        problems.push(`${file.name}：${(error as Error).message}`)
+      }
+    }
   } finally {
+    uploadError.value = problems.join('；')
     pending.value = ''
   }
 }
 
 function chooseFile(event: Event) {
   const input = event.currentTarget as HTMLInputElement
-  void upload(input.files?.[0])
+  void uploadVideos(Array.from(input.files ?? []), input === fileInput.value && Boolean(draft.asset))
   input.value = ''
 }
 
 function dropFile(event: DragEvent) {
   dragging.value = false
-  void upload(event.dataTransfer?.files[0])
+  void uploadVideos(Array.from(event.dataTransfer?.files ?? []))
+}
+
+function editQueuedVideo(assetId: string) {
+  if (pending.value || draft.asset?.id === assetId) return
+  const index = videoDrafts.value.findIndex(item => item.asset?.id === assetId)
+  if (index === -1) return
+  const [next] = videoDrafts.value.splice(index, 1, { ...draft })
+  Object.assign(draft, next)
+  tab.value = 'common'
+  topicInput.value = ''
+  coverSource.value = undefined
+  coverError.value = ''
+  uploadError.value = ''
+  submission.value = undefined
+  automaticAccounts.value = []
+  for (const id of Object.keys(bilibiliTags)) delete bilibiliTags[id]
+  for (const id of Object.keys(bilibiliDeclarations)) delete bilibiliDeclarations[id]
+  saveDraft()
+}
+
+function copyReleaseTargets() {
+  for (const video of videoDrafts.value) {
+    video.selected = [...draft.selected]
+    video.timing = draft.timing
+    video.publishAt = draft.publishAt
+  }
+  saveDraft()
+  feedback.value = '已将发布账号和时间应用到其余视频。'
 }
 
 function chooseCover(event: Event) {
@@ -1287,12 +1512,87 @@ function publishAccountLabel(accountId: string) {
   return account?.nickname || account?.label || '账号已变更'
 }
 
+function publishLoginState(accountId: string): AccountLoginState {
+  const account = savedAccounts.value.find(item => item.id === accountId)
+  return account ? savedAccountStatus(account) : 'unknown'
+}
+
+function publishLoginIssue(accountId: string) {
+  const state = publishLoginState(accountId)
+  if (state === 'needs_login') return '需要先登录'
+  if (state === 'wrong_account') return '请切换到任务绑定的账号'
+  if (state === 'duplicate_account') return '账号 ID 重复，请先核对'
+  return ''
+}
+
+function publishAccountAction(accountId: string) {
+  if (profileOpening.value === accountId) return '正在打开…'
+  const state = publishLoginState(accountId)
+  if (state === 'needs_login') return '去登录'
+  if (state === 'wrong_account') return '切换账号'
+  return '核对登录'
+}
+
+function preflightIssues(accountId: string) {
+  const issues = publishChecks.value.find(check => check.account_id === accountId)?.issues ?? []
+  const loginIssue = publishLoginIssue(accountId)
+  return loginIssue ? [...issues, loginIssue] : issues
+}
+
 function checkIssues(accountId: string) {
-  return publishChecks.value.find(check => check.account_id === accountId)?.issues ?? []
+  const issues = preflightIssues(accountId)
+  const entry = submission.value?.entries.find(item => item.account_id === accountId)
+  if (entry && needsBilibiliTag(entry)) {
+    const tag = bilibiliTags[accountId]?.trim()
+    if (tag && /[\s,#，＃、;；]|[。.!！?？:：]$/u.test(tag)) return [...issues, '请输入一个标签，不含空格、井号或分隔符。']
+    if (!tag && automaticAccounts.value.includes(accountId)) return [...issues, 'B 站自动投稿需要至少一个标签。']
+  }
+  if (automaticAccounts.value.includes(accountId) && !bilibiliDeclarations[accountId] &&
+      submission.value?.entries.some(entry => entry.account_id === accountId && entry.platform === 'bilibili')) {
+    return [...issues, '请选择符合视频内容的创作声明，或改为手动提交。']
+  }
+  return issues
 }
 
 function automaticIssues(accountId: string) {
   return publishChecks.value.find(check => check.account_id === accountId)?.automatic_issues ?? ['无法核对自动发表条件']
+}
+
+function localDateTime(date: Date) {
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
+}
+
+function suggestedPublishTime(rules: ScheduleRule[], value = '') {
+  const step = Math.max(1, ...rules.map(rule => rule.step_minutes)) * 60000
+  const now = Date.now()
+  const earliest = now + (Math.max(1, ...rules.map(rule => rule.min_minutes)) + 1) * 60000
+  const entered = new Date(value).getTime()
+  const latest = now + Math.min(...rules.map(rule => rule.max_days ?? Infinity)) * 86400000
+  const requestedSlot = Math.ceil(entered / step) * step
+  const slot = Number.isFinite(requestedSlot) && requestedSlot <= latest ? Math.max(earliest, requestedSlot) : earliest
+  return localDateTime(new Date(Math.ceil(slot / step) * step))
+}
+
+function publishTimeError(value: string, rules: ScheduleRule[]) {
+  const at = new Date(value)
+  const lead = at.getTime() - Date.now()
+  if (!Number.isFinite(lead) || lead <= 0) return '请选择未来的预约时间。'
+  if (rules.some(rule => rule.step_minutes === 5) && at.getUTCMinutes() % 5) return 'B 站请选择 5 分钟档位，例如 11:40、11:45。'
+  const tooSoon = Math.max(0, ...rules.map(rule => rule.min_minutes))
+  if (lead < tooSoon * 60000) return `所选平台至少需要提前 ${tooSoon} 分钟，已包含 5 分钟上传余量。`
+  const maxDays = Math.min(...rules.map(rule => rule.max_days ?? Infinity))
+  if (lead > maxDays * 86400000) return `所选平台只允许预约 ${maxDays} 天内的时间。`
+  return ''
+}
+
+function useSuggestedSchedule() {
+  draft.publishAt = suggestedPublishTime(scheduleRules.value, draft.publishAt)
+  saveDraft()
+}
+
+function chooseScheduledPublishing() {
+  if (!draft.publishAt) useSuggestedSchedule()
+  else saveDraft()
 }
 
 async function openReview() {
@@ -1305,9 +1605,12 @@ async function openReview() {
   if (topicInput.value.trim() && !addTopics()) return
   const checkedDraft = JSON.stringify(draft)
   const timing = draft.timing === 'later' ? new Date(draft.publishAt) : undefined
-  if (timing && (!Number.isFinite(timing.getTime()) || timing.getTime() <= Date.now())) {
-    error.value = '请选择尚未到达的发布时间。'
-    return
+  if (timing) {
+    const problem = publishTimeError(draft.publishAt, scheduleRules.value)
+    if (problem) {
+      error.value = problem
+      return
+    }
   }
   if (timing && selected.value.some(account => !nativeSchedulePlatforms.has(account.platform))) {
     error.value = 'YouTube、X 和 Instagram 仅支持立即同步，请分开安排定时任务。'
@@ -1315,6 +1618,7 @@ async function openReview() {
   }
   pending.value = 'preflight'
   try {
+    const coverIssues = new Map<string, string>()
     const next: Submission = {
       asset_id: draft.asset.id,
       cover_id: draft.coverOrientation === null ? draft.cover?.id : undefined,
@@ -1323,26 +1627,34 @@ async function openReview() {
       entries: await Promise.all(selected.value.map(async account => ({
         platform: account.platform,
         account_id: account.id,
-        ...(timing ? { publish_mode: 'automatic' as const } : {}),
         ...(draft.overrides[account.platform] ?? draft.common),
         tags: draft.tagOverrides[account.platform],
-        ...(draft.coverOrientation === null ? {} : await preparePlatformCover(account.platform)),
+        ...(draft.coverOrientation === null && !['bilibili', 'wechat'].includes(account.platform) ? {} :
+          await preparePlatformCover(account.platform).catch(() => {
+            coverIssues.set(account.id, '无法准备此平台的封面，请返回重新选择封面。')
+            return {}
+          })),
       }))),
     }
     if (page.value !== 'compose' || JSON.stringify(draft) !== checkedDraft) return
-    const checks = await api<PublishCheck[]>('/publish/preflight', json('POST', next))
+    const [checks] = await Promise.all([
+      api<PublishCheck[]>('/publish/preflight', json('POST', next)),
+      refreshAccounts(),
+    ])
     if (page.value !== 'compose' || JSON.stringify(draft) !== checkedDraft) return
-    for (const entry of next.entries) {
-      const account = savedAccounts.value.find(account => account.id === entry.account_id)
-      const detected = detectedIds.value[entry.platform]
-      if (account?.external_id && detected && account.id === activeAccountId(entry.platform) &&
-          account.external_id !== detected) {
-        checks.find(check => check.account_id === account.id)?.issues.push('当前登录 ID 与任务账号不同')
-      }
+    for (const check of checks) {
+      const issue = coverIssues.get(check.account_id)
+      if (issue) check.issues.push(issue)
     }
     if (JSON.stringify(next) !== JSON.stringify(submission.value) || JSON.stringify(checks) !== JSON.stringify(publishChecks.value)) {
       requestId.value = crypto.randomUUID()
       automaticAccounts.value = []
+    }
+    if (submission.value?.asset_id !== next.asset_id) {
+      for (const id of Object.keys(bilibiliTags)) delete bilibiliTags[id]
+    }
+    for (const entry of next.entries) {
+      if (entry.platform === 'bilibili') bilibiliDeclarations[entry.account_id] ??= ''
     }
     submission.value = next
     publishChecks.value = checks
@@ -1365,13 +1677,25 @@ function returnToEditor() {
 async function submit() {
   if (!reviewing.value || !submission.value || pending.value || !checkedEntries.value.length) return
   const checkedDraft = JSON.stringify(draft)
+  const confirmedAccounts = new Set(checkedEntries.value.map(entry => entry.account_id))
   pending.value = 'submit'
   reviewError.value = ''
   try {
-    const entries = checkedEntries.value.map(entry => ({
-      ...entry, publish_mode: submission.value?.scheduled_at || automaticAccounts.value.includes(entry.account_id) ? 'automatic' : 'manual',
+    const storedBeforeSubmit = localStorage.getItem('publish-draft')
+    await refreshAccounts()
+    if (!reviewing.value || !submission.value || JSON.stringify(draft) !== checkedDraft) return
+    const stillReady = checkedEntries.value.filter(entry => confirmedAccounts.has(entry.account_id))
+    if (!stillReady.length) {
+      reviewError.value = '本次确认的账号都未通过预检，请查看对应原因后再确认。'
+      return
+    }
+    const entries = stillReady.map(entry => ({
+      ...entry, publish_mode: automaticAccounts.value.includes(entry.account_id) ? 'automatic' : 'manual',
+      ...(needsBilibiliTag(entry) && bilibiliTags[entry.account_id]?.trim()
+        ? { tags: [bilibiliTags[entry.account_id].trim()] } : {}),
+      ...(entry.platform === 'bilibili' && bilibiliDeclarations[entry.account_id]
+        ? { bilibili_declaration: bilibiliDeclarations[entry.account_id] } : {}),
     }))
-    const skipped = draft.selected.filter(id => !entries.some(entry => entry.account_id === id))
     const batch = await api<Batch>('/batches', json('POST', {
       request_id: requestId.value,
       asset_id: submission.value.asset_id,
@@ -1380,37 +1704,51 @@ async function submit() {
       tags: submission.value.tags,
       entries,
       queue_sync: true,
-      current_profile: submission.value.scheduled_at
-        ? (entries.some(entry => nativeSchedulePlatforms.has(entry.platform)) ? await currentSyncProfile([]) : undefined)
-        : await currentSyncProfile(entries.filter(entry => entry.publish_mode === 'automatic').map(entry => entry.platform)),
+      allow_partial: true,
+      current_profile: await currentSyncProfile(
+        entries.filter(entry => entry.publish_mode === 'automatic').map(entry => entry.platform),
+        entries.some(entry => entry.publish_mode === 'manual' && entry.platform === 'bilibili' && entry.bilibili_declaration),
+      ),
     }))
+    const queuedAccounts = new Set(batch.tasks.map(task => task.account_id))
+    const skipped = draft.selected.filter(id => !queuedAccounts.has(id))
+    const skippedDetails = skipped.map(id => {
+      const issues = batch.skipped_accounts?.find(item => item.account_id === id)?.issues ?? checkIssues(id)
+      return issues.length ? `${publishAccountLabel(id)}（${issues[0]}）` : publishAccountLabel(id)
+    })
     recordsRevision += 1
     batches.value = [batch, ...batches.value.filter(item => item.id !== batch.id)]
     requestId.value = ''
     submission.value = undefined
     automaticAccounts.value = []
+    for (const id of queuedAccounts) if (id) {
+      delete bilibiliDeclarations[id]
+      delete bilibiliTags[id]
+    }
     if (skipped.length) draft.selected = skipped
     else {
-      Object.assign(draft, emptyDraft())
+      Object.assign(draft, videoDrafts.value.shift() ?? emptyDraft())
       tab.value = 'common'
+      topicInput.value = ''
     }
+    const nextVideo = !skipped.length && Boolean(draft.asset)
     changeRecordView('all')
     recordPage.value = 1
     recordQuery.value = ''
     recordPlatform.value = ''
     expandedBatch.value = batch.id
-    switchPage('records')
+    switchPage(nextVideo ? 'compose' : 'records')
     const auto = batch.tasks.filter(task => task.publish_mode === 'automatic').length
     const nativeCount = batch.tasks.filter(task => task.native_schedule_at).length
     const localSchedule = batch.schedule ? `${batch.tasks.length - nativeCount} 个账号将在 ${formatTime(batch.schedule.at)} 开始同步。` : ''
-    feedback.value = (nativeCount ? `${nativeCount} 个账号已排队提交平台预约。${localSchedule}`
+    feedback.value = (nativeCount ? `已排队同步预约，${auto} 个自动提交，${nativeCount - auto} 个等你确认。${localSchedule}`
       : localSchedule ? localSchedule
       : auto ? `已排队，${auto} 个账号将自动发表，${batch.tasks.length - auto} 个账号同步后手动发表。`
-      : `已为 ${batch.tasks.length} 个账号排队同步。`) + (skipped.length ? '其余账号保留在草稿。' : '')
+      : `已为 ${batch.tasks.length} 个账号排队同步。`) + (skipped.length ? `${skippedDetails.join('、')}保留在草稿。` : '')
     if (batch.local_sync_profile !== undefined) void runQueuedBatch(batch.id, batch.local_sync_profile)
     try {
-      const sameDraft = JSON.stringify(readDraft()) === checkedDraft
-      if (sameDraft && skipped.length) saveDraft()
+      const sameDraft = localStorage.getItem('publish-draft') === storedBeforeSubmit
+      if (sameDraft && (skipped.length || nextVideo)) saveDraft()
       else if (sameDraft) localStorage.removeItem('publish-draft')
     } catch {
       feedback.value += ' 浏览器未能清除已提交的草稿。'
@@ -1448,9 +1786,7 @@ function openCopyEditor(task: Task) {
   if (pending.value || !canEditCopy(task)) return
   copyError.value = ''
   const scheduledAt = task.native_schedule_at ? new Date(task.native_schedule_at) : undefined
-  const publishAt = scheduledAt && Number.isFinite(scheduledAt.getTime())
-    ? new Date(scheduledAt.getTime() - scheduledAt.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
-    : ''
+  const publishAt = scheduledAt && Number.isFinite(scheduledAt.getTime()) ? localDateTime(scheduledAt) : ''
   copyEdit.value = { task, draft: { title: task.title, description: task.description }, publishAt }
   copyDialog.value?.showModal()
 }
@@ -1463,7 +1799,11 @@ async function saveTaskCopy() {
   try {
     const { title, description, native_schedule_at } = state.task
     const scheduledAt = native_schedule_at ? new Date(state.publishAt) : undefined
-    if (scheduledAt && !Number.isFinite(scheduledAt.getTime())) throw new Error('请选择预约时间。')
+    if (scheduledAt) {
+      const rule = copyScheduleRule.value
+      const problem = publishTimeError(state.publishAt, rule ? [rule] : [])
+      if (problem) throw new Error(problem)
+    }
     const updated = await api<Batch>(`/tasks/${state.task.id}/copy`, json('PATCH', {
       ...state.draft, previous: { title, description },
       previous_scheduled_at: native_schedule_at, scheduled_at: scheduledAt?.toISOString(),
@@ -1533,7 +1873,8 @@ async function markPlatformDeleted(task: Task) {
 }
 
 function refreshAccounts() {
-  if (page.value !== 'accounts') return
+  if (page.value !== 'accounts' && page.value !== 'compose') return
+  if (page.value === 'compose') nextPublishAccountRefresh = Date.now() + 5000
   accountsRefresh ??= loadAccountStates().finally(() => { accountsRefresh = undefined })
   return accountsRefresh
 }
@@ -1602,21 +1943,33 @@ function accountsForPlatform(platform: string) {
   return savedAccounts.value.filter(account => account.platform === platform)
 }
 
+function hasAccountConflict(account: SavedAccount) {
+  if (account.identity_conflict) return true
+  const { id, platform, external_id } = account
+  if (external_id) return false
+  if (accountSupport.value !== 'ready' || id !== activeAccountId(platform)) return accountLoginStates.value[id] === 'duplicate_account'
+  const detected = detectedIds.value[platform]
+  return Boolean(detected && savedAccounts.value.some(item => item.id !== id && item.platform === platform && item.external_id === detected))
+}
+
 function savedAccountStatus(account: SavedAccount): AccountLoginState {
+  if (hasAccountConflict(account)) return 'duplicate_account'
   const { id, platform, external_id } = account
   if (accountSupport.value !== 'ready' || id !== activeAccountId(platform)) return accountLoginStates.value[id] ?? 'unknown'
   const status = accountStates.value[platform] ?? 'unknown'
   if (status === 'logged_in' && external_id && detectedIds.value[platform] && detectedIds.value[platform] !== external_id) {
     return 'wrong_account'
   }
-  return status
+  const reported = accountLoginStates.value[id]
+  if (status === 'logged_in' && !detectedIds.value[platform] && external_id && reported === 'wrong_account') return reported
+  return status === 'unknown' ? reported ?? status : status
 }
 
 function accountActionLabel(account: SavedAccount) {
   if (profileOpening.value === account.id) return '正在打开…'
   const status = savedAccountStatus(account)
   if (status === 'needs_login') return '去登录'
-  if (status === 'wrong_account') return '切换账号'
+  if (status === 'wrong_account' || status === 'duplicate_account') return '切换账号'
   return status === 'logged_in' ? '打开后台' : '打开检查'
 }
 
@@ -1721,6 +2074,8 @@ async function saveAccount() {
     if (edit.kind === 'add') {
       accountSelections[edit.platform] = account.id
       await openAccountProfile(account.id)
+    } else {
+      void refreshAccounts()
     }
   } catch (e) {
     accountError.value = (e as Error).message
@@ -1738,7 +2093,7 @@ async function openAccountProfile(id: string, platform?: string) {
     if (platform) {
       const profile = id === `default-${platform}` ? '' : id
       const assistant = await extensionRequest('ping').catch(() => undefined)
-      if (assistant?.egoBound && assistant.accountProfiles && assistant.profile === profile) {
+      if (assistant?.egoBound && assistant.queueOrigin === location.origin && assistant.accountProfiles && assistant.profile === profile) {
         await extensionRequest('account-open', undefined, platform)
         void refreshAccounts()
         return
@@ -1767,7 +2122,7 @@ function switchPage(next: Page) {
   page.value = next
   history.replaceState(history.state, '', `#${next}`)
   if (publishing && changed) window.scrollTo(0, 0)
-  if (next === 'accounts') void refreshAccounts()
+  if (next === 'accounts' || next === 'compose') void refreshAccounts()
   if (next === 'data') void loadData()
   if (next === 'records') void fetchRecordPage().catch(e => { error.value = (e as Error).message })
 }
@@ -1780,7 +2135,7 @@ onMounted(() => {
   if (page.value === 'data') {
     void loadData()
   }
-  if (page.value === 'accounts') {
+  if (page.value === 'accounts' || page.value === 'compose') {
     void refreshAccounts()
   } else {
     void extensionRequest('ping').then(result => {
@@ -1795,7 +2150,8 @@ onMounted(() => {
       nextBoardRefresh = Date.now() + (Date.now() < fastMetricsRefreshUntil ? 5000 : 30000)
       void loadData(true)
     }
-    if (page.value === 'accounts' && !document.hidden) {
+    if (!document.hidden && (page.value === 'accounts' ||
+        (page.value === 'compose' && Date.now() >= nextPublishAccountRefresh))) {
       void refreshAccounts()
     }
     if (page.value === 'records' && !pending.value &&
@@ -1849,18 +2205,26 @@ onUnmounted(() => {
       <section class="publish-panel publish-content" aria-labelledby="publish-content-title">
         <header class="publish-panel-heading">
           <h2 id="publish-content-title">发布内容</h2>
-          <button v-if="draft.asset" class="publish-button" type="button" :disabled="!!pending || capturingCover" @click="fileInput?.click()">更换视频</button>
+          <div v-if="draft.asset" class="publish-video-actions">
+            <button class="publish-button" type="button" :disabled="!!pending || capturingCover" @click="addVideoInput?.click()">添加视频</button>
+            <button class="publish-button" type="button" :disabled="!!pending || capturingCover" @click="fileInput?.click()">更换视频</button>
+          </div>
         </header>
         <input ref="fileInput" type="file" accept=".mp4,video/mp4" hidden @change="chooseFile" />
+        <input ref="addVideoInput" type="file" accept=".mp4,video/mp4" multiple hidden @change="chooseFile" />
+        <div v-if="stagedVideos.length > 1" class="publish-tabs publish-video-drafts" role="group" aria-label="待发布视频">
+          <button v-for="video in stagedVideos" :key="video.asset?.id" type="button" :aria-pressed="video.asset?.id === draft.asset?.id"
+            :disabled="!!pending || capturingCover" @click="video.asset && editQueuedVideo(video.asset.id)">{{ video.asset?.filename }}</button>
+        </div>
         <div v-if="draft.asset" class="publish-video">
           <video ref="previewVideo" :key="draft.asset.id" :src="'/api/assets/' + draft.asset.id" controls playsinline preload="metadata" aria-label="视频预览"
             @loadedmetadata="readCoverVideoShape" />
           <div class="file-info"><strong>{{ draft.asset.filename }}</strong><span>{{ formatSize(draft.asset.size) }}</span></div>
         </div>
-        <button v-else class="publish-drop" type="button" :class="{ dragging }" :disabled="!!pending" @click="fileInput?.click()"
+        <button v-else class="publish-drop" type="button" :class="{ dragging }" :disabled="!!pending" @click="addVideoInput?.click()"
           @dragover.prevent="dragging = true" @dragleave="dragging = false" @drop.prevent="dropFile">
           <span class="publish-upload-mark" aria-hidden="true">↑</span>
-          <span><strong>{{ pending === 'upload' ? '正在上传视频…' : '选择或拖入视频' }}</strong><small>MP4，最大 250 MB</small></span>
+          <span><strong>{{ pending === 'upload' ? '正在上传视频…' : '选择或拖入视频' }}</strong><small>可多选 MP4，每个最大 250 MB</small></span>
         </button>
         <p v-if="draft.asset && pending === 'upload'" class="publish-help" role="status">正在上传新视频…</p>
         <p v-if="uploadError" class="field-error" role="alert">{{ uploadError }}</p>
@@ -1904,20 +2268,22 @@ onUnmounted(() => {
           <label v-for="platform in [...new Set(selected.map(account => account.platform))].filter(id => coverOptionsForPlatform(id).length)" :key="platform">
             {{ syncPlatformName(platform) }}
             <span v-if="platform === 'douyin' && hasDouyinCoverPair">横版 4:3 + 竖版 3:4</span>
-            <select v-else :aria-label="syncPlatformName(platform) + '封面'" :value="draft.coverByPlatform[platform] ?? ''" :disabled="!!pending"
+            <span v-else-if="platform === 'bilibili'">16:9 封面 · 官网自动生成 4:3</span>
+            <select v-else :aria-label="syncPlatformName(platform) + '封面'"
+              :value="platform === 'wechat' && hasWechatCoverPair && draft.coverByPlatform.wechat !== 'default' ? '' : draft.coverByPlatform[platform] ?? ''" :disabled="!!pending"
               @change="setPlatformCover(platform, ($event.target as HTMLSelectElement).value)">
-              <option value="">{{ draft.coverOrientation && draft.covers[draft.coverOrientation]
+              <option value="">{{ platform === 'wechat' && hasWechatCoverPair ? '个人主页 3:4 + 分享卡片 4:3' : draft.coverOrientation && draft.covers[draft.coverOrientation]
                 ? '跟随当前 · ' + coverOptionLabel(platform, draft.coverOrientation) : '跟随当前' }}</option>
               <option v-if="platform === 'wechat'" value="default">使用平台默认封面</option>
               <template v-for="(label, orientation) in coverOrientations" :key="orientation">
-                <option v-if="draft.covers[orientation]"
+                <option v-if="draft.covers[orientation] && !(platform === 'wechat' && hasWechatCoverPair)"
                   :value="orientation">{{ coverOptionLabel(platform, orientation) }}</option>
               </template>
             </select>
           </label>
         </div>
         <PublishCoverEditor v-if="coverSource" :file="coverSource" :initial="draft.coverOrientation ?? 'landscape'"
-          :options="supportedCoverSlots"
+          :options="bilibiliOnly || wechatOnly ? visibleCoverSlots : supportedCoverSlots"
           :busy="pending === 'cover'" :error="coverError" @save="saveCover" @close="coverSource = undefined; coverError = ''" />
 
         <div class="publish-copy">
@@ -1951,36 +2317,54 @@ onUnmounted(() => {
       <aside class="publish-panel publish-targets" aria-labelledby="publish-targets-title">
         <header class="publish-panel-heading"><h2 id="publish-targets-title">发布账号</h2><span>已选 {{ selected.length }} 个</span></header>
         <div class="publish-platform-grid">
-          <label v-for="{ account, platform } in accountRows" :key="account.id" class="publish-platform-option">
-            <input v-model="draft.selected" type="checkbox" :value="account.id" :aria-label="`${platform.name} ${publishAccountLabel(account.id)}`" @change="saveDraft" />
-            <img v-if="platformIcons[account.platform]" class="publish-platform-icon" :src="platformIcons[account.platform]" alt="" />
-            <span class="publish-target-name">
-              <strong>{{ publishAccountLabel(account.id) }}</strong>
-              <small>{{ platform.name }}<template v-if="account.external_id"> · {{ account.external_id }}</template></small>
-            </span>
-            <span class="publish-platform-check" aria-hidden="true"></span>
-          </label>
+          <div v-for="{ account, platform } in publishAccountRows" :key="account.id" class="publish-platform-option">
+            <label class="publish-platform-select">
+              <input v-model="draft.selected" type="checkbox" :value="account.id" :aria-label="`${platform.name} ${publishAccountLabel(account.id)}`"
+                :aria-describedby="'publish-login-' + account.id" @change="saveDraft" />
+              <img v-if="platformIcons[account.platform]" class="publish-platform-icon" :src="platformIcons[account.platform]" alt="" />
+              <span class="publish-target-name">
+                <strong>{{ publishAccountLabel(account.id) }}</strong>
+                <small>{{ platform.name }}<template v-if="account.external_id"> · {{ account.external_id }}</template></small>
+              </span>
+              <span class="publish-platform-check" aria-hidden="true"></span>
+            </label>
+            <div class="publish-account-login">
+              <span :id="'publish-login-' + account.id" class="account-login-state" :data-state="publishLoginState(account.id)">
+                <i aria-hidden="true"></i>{{ accountLabels[publishLoginState(account.id)] }}
+              </span>
+              <button v-if="publishLoginState(account.id) !== 'logged_in'" class="publish-login-button" type="button"
+                :data-state="publishLoginState(account.id)" :disabled="!!profileOpening || !!pending"
+                :aria-label="`${platform.name} ${publishAccountLabel(account.id)} ${publishAccountAction(account.id)}`"
+                @click="openAccountProfile(account.id, platform.id)">{{ publishAccountAction(account.id) }}</button>
+            </div>
+          </div>
         </div>
-        <p v-if="!accountRows.length && !error" class="publish-help">正在加载发布账号…</p>
-        <p v-if="selected.some(account => !nativeSchedulePlatforms.has(account.platform))" class="publish-help">海外平台立即同步视频和文案，封面与最终发表请在官网确认。请先在账号管理核对当前登录账号。</p>
+        <p v-if="publishAccountRows.length < accountRows.length" class="publish-help">重复账号暂停发布。请在<button class="text-button" type="button" @click="switchPage('accounts')">账号管理</button>核对平台 ID。</p>
+        <p v-else-if="!accountRows.length && !error" class="publish-help">正在加载发布账号…</p>
+        <p v-if="selected.some(account => publishLoginIssue(account.id))" class="publish-help" role="status">已选账号中有登录问题，处理后即可一起同步。</p>
+        <p v-if="selected.some(account => !nativeSchedulePlatforms.has(account.platform))" class="publish-help">海外平台立即同步视频和文案，封面与最终发表请在官网确认。</p>
         <fieldset class="publish-timing" :disabled="!!pending">
           <legend>发布时间</legend>
           <div class="publish-timing-options">
             <label><input v-model="draft.timing" name="publish-timing" type="radio" value="now" @change="saveDraft" />立即同步</label>
-            <label><input v-model="draft.timing" name="publish-timing" type="radio" value="later" @change="saveDraft" />定时发布</label>
+            <label><input v-model="draft.timing" name="publish-timing" type="radio" value="later" @change="chooseScheduledPublishing" />定时发布</label>
           </div>
           <template v-if="draft.timing === 'later'">
-            <label class="field">计划发布时间<input v-model="draft.publishAt" type="datetime-local" @change="saveDraft" /></label>
-            <p class="publish-help">按当前浏览器时区（{{ publishTimeZone }}）设置。</p>
-            <p v-if="selected.some(account => nativeSchedulePlatforms.has(account.platform))" class="publish-help">支持预约的平台会立即上传并提交。看到「已预约」后即可关闭工作台。</p>
+            <label class="field">计划发布时间<input v-model="draft.publishAt" type="datetime-local" :step="scheduleStep * 60" @change="saveDraft" /></label>
+            <p v-if="draftScheduleError" class="field-error" role="status">{{ draftScheduleError }}
+              <button class="text-button" type="button" @click="useSuggestedSchedule">使用建议时间</button>
+            </p>
+            <p class="publish-help">按浏览器时区（{{ publishTimeZone }}）设置。<template v-if="scheduleStep === 5">B 站预约按 5 分钟一档。</template></p>
+            <p v-if="selected.some(account => nativeSchedulePlatforms.has(account.platform))" class="publish-help">确认后会立即同步视频和预约时间。可在预览页按账号选择自动提交或到官网手动确认。</p>
           </template>
           <p v-else class="publish-help">确认后开始同步，可在预览页选择同步后手动发表或自动发表。</p>
+          <button v-if="videoDrafts.length" class="publish-button" type="button" @click="copyReleaseTargets">将账号和时间应用到其余视频</button>
         </fieldset>
       </aside>
 
       <footer class="publish-panel publish-footer">
-        <span class="publish-draft-state">草稿自动保存在此浏览器</span>
-        <button class="publish-button is-primary" type="button" :disabled="!!pending || !accountRows.length" @click="openReview">{{ pending === 'preflight' ? '正在检查…' : '预览并确认' }}</button>
+        <span class="publish-draft-state">{{ videoDrafts.length ? `${stagedVideos.length} 个视频待发布，请逐条预览确认` : '草稿自动保存在此浏览器' }}</span>
+        <button class="publish-button is-primary" type="button" :disabled="!!pending || !publishAccountRows.length" @click="openReview">{{ pending === 'preflight' ? '正在检查…' : '预览并确认' }}</button>
       </footer>
     </div>
 
@@ -1994,7 +2378,7 @@ onUnmounted(() => {
           </button>
         </div>
         <div class="publish-video">
-          <video :src="'/api/assets/' + submission.asset_id" :poster="previewEntry?.cover_id || submission.cover_id ? '/api/covers/' + (previewEntry?.cover_id ?? submission.cover_id) : undefined" controls playsinline preload="metadata" aria-label="待发布视频" />
+          <video :src="'/api/assets/' + submission.asset_id" :poster="reviewCovers(previewEntry).length ? '/api/covers/' + reviewCovers(previewEntry)[0].id : undefined" controls playsinline preload="metadata" aria-label="待发布视频" />
           <div class="file-info"><strong>{{ draft.asset.filename }}</strong><span>{{ formatSize(draft.asset.size) }}</span></div>
         </div>
         <div v-if="reviewCovers(previewEntry).length" class="publish-review-cover-list" aria-label="发布封面">
@@ -2026,9 +2410,18 @@ onUnmounted(() => {
               <small v-for="issue in checkIssues(entry.account_id)" :key="issue" class="publish-check-error">{{ issue }}</small>
             </span>
             <span class="publish-check-state" :class="{ blocked: checkIssues(entry.account_id).length }">
-              {{ checkIssues(entry.account_id).length ? '需修改' : '资料通过' }}
+              {{ publishLoginIssue(entry.account_id) ? accountLabels[publishLoginState(entry.account_id)] : checkIssues(entry.account_id).length ? '需修改' : '资料通过' }}
             </span>
-            <button v-if="entry.cover_id || submission.cover_id" type="button" class="publish-check-cover"
+            <div v-if="publishLoginState(entry.account_id) !== 'logged_in'" class="publish-account-login publish-check-login">
+              <span v-if="!publishLoginIssue(entry.account_id)" class="account-login-state" :data-state="publishLoginState(entry.account_id)">
+                <i aria-hidden="true"></i>{{ accountLabels[publishLoginState(entry.account_id)] }}
+              </span>
+              <button class="publish-login-button" type="button" :data-state="publishLoginState(entry.account_id)"
+                :disabled="!!profileOpening || !!pending"
+                :aria-label="`${platformInfo(entry.platform)?.name || entry.platform} ${publishAccountLabel(entry.account_id)} ${publishAccountAction(entry.account_id)}`"
+                @click="openAccountProfile(entry.account_id, entry.platform)">{{ publishAccountAction(entry.account_id) }}</button>
+            </div>
+            <button v-if="reviewCovers(entry).length" type="button" class="publish-check-cover"
               :aria-label="`查看${publishAccountLabel(entry.account_id)}的实际封面`" @click="previewAccount = entry.account_id">
               <span v-for="cover in reviewCovers(entry)" :key="cover.id">
                 <img :src="'/api/covers/' + cover.id" alt="" />
@@ -2036,29 +2429,42 @@ onUnmounted(() => {
               </span>
             </button>
             <small v-else-if="entry.platform === 'wechat'" class="publish-check-cover">使用平台默认封面</small>
-            <div v-if="!checkIssues(entry.account_id).length" class="publish-mode">
-              <span v-if="submission.scheduled_at">{{ nativeSchedulePlatforms.has(entry.platform) ? '现在提交平台预约' : '到时同步并自动发表' }}</span>
-              <label v-else-if="!automaticIssues(entry.account_id).length">
+            <div v-if="!preflightIssues(entry.account_id).length" class="publish-mode">
+              <label v-if="!automaticIssues(entry.account_id).length">
                 <input v-model="automaticAccounts" type="checkbox" :value="entry.account_id" :disabled="!!pending"
-                  :aria-label="`${publishAccountLabel(entry.account_id)} 自动公开发表`" />
-                同步后自动公开发表
+                  :aria-label="`${publishAccountLabel(entry.account_id)} ${submission.scheduled_at ? '同步后自动提交预约' : '自动公开发表'}`" />
+                {{ submission.scheduled_at ? '同步后自动提交预约' : '同步后自动公开发表' }}
               </label>
-              <span v-else>{{ nativeSchedulePlatforms.has(entry.platform) ? '同步后由你发表' : '官网确认发表' }}</span>
+              <span v-else>{{ submission.scheduled_at ? '到官网手动确认预约' : nativeSchedulePlatforms.has(entry.platform) ? '同步后由你发表' : '官网确认发表' }}</span>
               <small v-if="automaticIssues(entry.account_id).length">{{ automaticIssues(entry.account_id)[0] }}</small>
-              <small v-else-if="entry.platform === 'bilibili' && automaticAccounts.includes(entry.account_id)">采用官网投稿页已选的分区和标签</small>
+              <label v-if="entry.platform === 'bilibili'" class="field">
+                创作声明
+                <select v-model="bilibiliDeclarations[entry.account_id]" :disabled="!!pending">
+                  <option value="">{{ automaticAccounts.includes(entry.account_id) ? '请选择符合视频内容的声明' : '到 B 站手动选择' }}</option>
+                  <option v-for="option in bilibiliDeclarationOptions" :key="option">{{ option }}</option>
+                </select>
+              </label>
+              <label v-if="needsBilibiliTag(entry)" class="field">
+                投稿标签
+                <input v-model.trim="bilibiliTags[entry.account_id]" type="text" maxlength="20" :disabled="!!pending"
+                  placeholder="例如 设备试机" :aria-label="publishAccountLabel(entry.account_id) + ' B 站投稿标签'" />
+              </label>
+              <small v-if="entry.platform === 'bilibili'">{{ needsBilibiliTag(entry)
+                ? '标签仅用于 B 站，自动投稿必填。' : '已将话题用作 B 站标签。' }}{{ automaticAccounts.includes(entry.account_id)
+                ? '沿用官网分区，未选中时暂停投稿。' : '同步后由你核对并提交。' }}</small>
             </div>
           </li>
         </ul>
-        <p v-if="submission.scheduled_at" class="publish-help">计划发布时间 {{ formatTime(submission.scheduled_at) }}。需修改的账号会保留在草稿。</p>
+        <p v-if="submission.scheduled_at" class="publish-help">计划发布时间 {{ formatTime(submission.scheduled_at) }}。勾选的账号会自动提交预约，其余账号请在官网确认预约，预约成功后由平台到点发布。需修改的账号会保留在草稿。</p>
         <p v-else class="publish-help">勾选的账号会在同步完成后公开发表。登录状态会在同步时核对，需修改的账号会保留在草稿。</p>
       </aside>
 
       <footer class="publish-panel publish-footer">
         <p v-if="reviewError" class="field-error" role="alert">{{ reviewError }}</p>
-        <span class="publish-draft-state">{{ submission.scheduled_at && checkedEntries.length ? `${checkedEntries.length} 个账号 · 计划 ${formatTime(submission.scheduled_at)} 发布` : automaticCount ? `${automaticCount} 个账号自动公开发表 · ${checkedEntries.length - automaticCount} 个同步后手动发表`
-          : checkedEntries.length ? `将同步 ${checkedEntries.length} 个账号` : '请返回编辑并修正预检问题' }}</span>
+        <span class="publish-draft-state">{{ submission.scheduled_at && checkedEntries.length ? `${automaticCount} 个自动提交预约 · ${checkedEntries.length - automaticCount} 个手动确认` : automaticCount ? `${automaticCount} 个账号自动公开发表 · ${checkedEntries.length - automaticCount} 个同步后手动发表`
+          : checkedEntries.length ? `将同步 ${checkedEntries.length} 个账号` : '请修正预检问题' }}{{ reviewSkippedCount && checkedEntries.length ? ` · ${reviewSkippedCount} 个保留在草稿` : '' }}</span>
         <button class="publish-button is-primary" type="button" :disabled="!!pending || !checkedEntries.length" @click="submit">
-          {{ pending === 'submit' ? '正在排队…' : submission.scheduled_at ? '确认定时发布' : automaticCount ? '确认并自动发表' : '确认并开始同步' }}
+          {{ pending === 'submit' ? '正在排队…' : submission.scheduled_at ? (automaticCount ? '确认定时发布' : '同步定时设置') : automaticCount ? '确认并自动发表' : '确认并开始同步' }}
         </button>
       </footer>
     </div>
@@ -2180,19 +2586,26 @@ onUnmounted(() => {
                     <ul v-if="task.tags?.length" class="publish-topic-list" aria-label="平台独立话题">
                       <li v-for="tag in task.tags" :key="tag">#{{ tag }}</li>
                     </ul>
-                    <p v-if="task.native_schedule_at" class="publish-help">{{ syncPlatformName(task.platform) }}预约时间 {{ formatTime(task.native_schedule_at) }}。预约成功后可到平台管理。</p>
-                    <p v-if="task.platform_sync" class="sync-note" role="status">{{ task.platform_sync.message }}</p>
+                    <p v-if="task.native_schedule_at" class="publish-help">{{ syncPlatformName(task.platform) }}预约时间 {{ formatTime(task.native_schedule_at) }}。<template v-if="task.status === 'submitted' && Date.parse(task.native_schedule_at) > Date.now()">到点后工作台会自动核对发布结果，请保持工作台服务运行。</template></p>
+                    <p v-if="task.platform_sync" class="sync-note" role="status">{{ progressNote(task) }}</p>
+                    <div v-if="task.platform_sync?.status === 'cover_pending' && task.cover" class="publish-review-cover-list" aria-label="所选封面">
+                      <figure v-for="cover in [task.cover, task.secondary_cover].filter((item): item is Cover => Boolean(item))" :key="cover.id" class="publish-task-cover">
+                        <img :src="'/api/covers/' + cover.id" alt="" />
+                        <figcaption>{{ cover.filename }}</figcaption>
+                      </figure>
+                    </div>
                     <p v-if="task.platform_work_id" class="publish-help" style="overflow-wrap:anywhere">作品编号 {{ task.platform_work_id }}</p>
                     <div v-if="task.platform_sync?.status !== 'scheduled' && task.platform_sync?.status !== 'cancelled'" class="publish-detail-actions">
-                      <button v-if="canOpenEditor(task)" class="publish-button is-primary" type="button" :disabled="!!pending" @click="continuePublishing(task)">{{ needsEditorResync(task) ? '重新同步' : task.platform_sync?.status === 'cover_pending' ? '检查封面' : '继续发布' }}</button>
-                      <button v-else-if="canSync(task)" class="publish-button is-primary" type="button" :disabled="!!pending" @click="syncPlatform(task)">{{ task.platform_sync?.status === 'retry_confirm' ? '确认未发布，重试' : task.platform_sync?.status === 'uncertain' ? '核对后重试' : task.platform_sync?.status === 'failed' ? '重试同步' : task.platform_sync?.status === 'queued' ? '继续同步' : task.platform_sync?.status === 'copy_changed' ? '重新同步' : '同步到' + syncPlatformName(task.platform) }}</button>
+                      <button v-if="canOpenEditor(task)" class="publish-button is-primary" type="button" :disabled="!!pending" @click="continuePublishing(task)">{{ needsEditorResync(task) ? '重新同步' : task.platform_sync?.status === 'cover_pending' ? '打开原发布页' : task.native_schedule_at ? '继续预约' : '继续发布' }}</button>
+                      <button v-if="canSync(task) && (!canOpenEditor(task) || task.platform_sync?.status === 'cover_pending')"
+                        class="publish-button" :class="{ 'is-primary': !canOpenEditor(task) }" type="button" :disabled="!!pending" @click="syncPlatform(task)">{{ task.platform_sync?.status === 'retry_confirm' ? '确认未发布，重试' : ['uncertain', 'cover_pending'].includes(task.platform_sync?.status ?? '') ? '核对后重试' : ['failed', 'launch_failed'].includes(task.platform_sync?.status ?? '') ? '重试同步' : task.platform_sync?.status === 'queued' ? '继续同步' : task.platform_sync?.status === 'copy_changed' ? '重新同步' : '同步到' + syncPlatformName(task.platform) }}</button>
                       <button v-if="canEditCopy(task)" class="publish-button" type="button" :disabled="!!pending" @click="openCopyEditor(task)">{{ task.native_schedule_at ? '修改任务' : '修改文案' }}</button>
                       <button v-if="canCheckPublication(task)" class="publish-button"
                         type="button" :disabled="!!pending" @click="openPublishCheck(task)">回查作品状态</button>
-                      <button v-if="task.account_id" class="publish-button" type="button" :disabled="!!profileOpening" @click="openAccountProfile(task.account_id)">打开账号窗口</button>
+                      <button v-if="task.account_id" class="publish-button" type="button" :disabled="!!profileOpening" @click="openAccountProfile(task.account_id)">{{ task.platform_sync?.status === 'waiting_login' ? '去登录' : '打开账号窗口' }}</button>
                       <a v-else class="publish-button" :href="platformInfo(task.platform)?.studio" target="_blank" rel="noopener noreferrer">打开官方后台</a>
                       <a v-if="task.url" class="publish-button" :href="task.url" target="_blank" rel="noopener noreferrer">查看作品</a>
-                      <button v-if="task.status === 'published'" class="publish-button" type="button" :disabled="!!pending" @click="markPlatformDeleted(task)">标记平台已删除</button>
+                      <button v-if="task.status === 'published' || (task.status === 'submitted' && task.native_schedule_at && task.platform_work_id)" class="publish-button" type="button" :disabled="!!pending" @click="markPlatformDeleted(task)">标记平台已删除</button>
                       <button class="publish-button" type="button" @click="copyTask(task, task.tags ?? batch.tags)">复制文案</button>
                       <button v-if="needsManualRegistration(task)" class="publish-button" type="button" @click="startEdit(task)">登记结果</button>
                       <button v-if="task.platform === 'wechat' && task.status === 'published'" class="publish-button" type="button" @click="openMetrics(task)">作品数据</button>
@@ -2233,29 +2646,39 @@ onUnmounted(() => {
         <h1 id="work-data-title">{{ dataView === 'dashboard' ? '视频运营大屏' : '作品数据' }}</h1>
         <div v-if="dataView === 'works'" class="directory-actions">
           <button type="button" class="directory-button" :disabled="loadingData || !!refreshingMetric" @click="loadData()">{{ loadingData ? '正在刷新…' : '刷新列表' }}</button>
-          <button type="button" class="directory-button strong" :disabled="collectBusy" @click="runCollector()">{{ collectBusy ? '正在启动…' : '立即采集' }}</button>
+          <button type="button" class="directory-button strong" :disabled="collectBusy" @click="runCollector()">{{ collectBusy ? '采集中…' : '立即采集' }}</button>
         </div>
       </header>
       <div class="publish-tabs ops-view-tabs" role="group" aria-label="作品数据视图">
         <button type="button" :aria-pressed="dataView === 'dashboard'" @click="dataView = 'dashboard'">运营大屏</button>
         <button type="button" :aria-pressed="dataView === 'works'" @click="dataView = 'works'">作品列表</button>
       </div>
-      <OperationsDashboard v-if="dataView === 'dashboard'" :entries="dashboardEntries" :metrics="allBoardMetrics" :platforms="platforms" :accounts="collected.accounts" :collecting="collectBusy" :collect-notice="collectNotice"
+      <div class="work-data-scope">
+        <select v-model="dataPlatform" aria-label="筛选作品平台">
+          <option value="">全部平台</option>
+          <option v-for="platform in platforms" :key="platform.id" :value="platform.id">{{ platform.name }}</option>
+        </select>
+        <select v-model="includeHistory" aria-label="作品数据范围">
+          <option :value="false">最新采集</option>
+          <option :value="true">含历史数据</option>
+        </select>
+        <strong>{{ worksTotal }} 条作品</strong>
+        <span v-for="item in workTotals" :key="item.key">{{ metricLabels[item.key] }} <b>{{ item.value }}</b>
+          <small v-if="item.count && item.count < worksTotal">（{{ item.count }}/{{ worksTotal }}）</small>
+        </span>
+        <small v-if="lastObserved">最近快照 {{ formatTime(lastObserved) }}</small>
+      </div>
+      <OperationsDashboard v-if="dataView === 'dashboard'" :platform="dataPlatform" :key="String(includeHistory)" :entries="dashboardEntries" :metrics="allBoardMetrics" :platforms="platforms" :accounts="collected.accounts" :collecting="collectBusy" :collect-notice="collectNotice"
         :overview="operationsOverview" :overview-error="overviewError" :followers="followerCards" :follower-error="followerError" :loading="loadingData" :error="dataError"
         @refresh="loadData" @collect="runCollector()" @details="openDashboardWork" @records="changeRecordView('all'); switchPage('records')" />
       <div v-else class="directory-panel">
-        <div class="directory-toolbar">
-          <select v-model="dataPlatform" aria-label="筛选作品平台">
-            <option value="">全部平台</option>
-            <option v-for="platform in platforms" :key="platform.id" :value="platform.id">{{ platform.name }}</option>
-          </select>
-        </div>
         <p v-if="collectNotice" class="ops-collector-notice" role="status">{{ collectNotice }}</p>
         <p v-if="dataError" class="notice error" role="alert">{{ dataError }}</p>
         <p v-if="loadingData && !worksTotal" class="directory-empty" role="status">正在加载作品数据…</p>
         <div v-else-if="!worksTotal" class="directory-empty">
-          <h2>{{ dataPlatform ? '此平台暂无已发布作品' : '当前没有已发布的作品' }}</h2>
-          <button v-if="dataPlatform" type="button" class="directory-button" @click="dataPlatform = ''">查看全部平台</button>
+          <h2>{{ !includeHistory ? '最新采集未返回作品' : dataPlatform ? '此平台暂无已发布作品' : '当前没有已发布的作品' }}</h2>
+          <button v-if="!includeHistory" type="button" class="directory-button" @click="includeHistory = true">查看历史数据及待采集作品</button>
+          <button v-else-if="dataPlatform" type="button" class="directory-button" @click="dataPlatform = ''">查看全部平台</button>
           <template v-else>
             <p>在发布工作台登记为已发布后，作品会出现在这里。</p>
             <button type="button" class="directory-button strong" @click="changeRecordView('all'); switchPage('records')">去发布工作台</button>
@@ -2271,7 +2694,8 @@ onUnmounted(() => {
                     <PublishThumbnail :asset-id="task.assetId" :cover-id="task.coverId" />
                     <div>
                       <div>{{ task.title }}</div>
-                      <span class="directory-platform"><img v-if="platformIcons[task.platform]" :src="platformIcons[task.platform]" alt="" />{{ platformInfo(task.platform)?.name || task.platform }}</span>
+                      <small v-if="snapshot?.published_at">发布 {{ formatTime(snapshot.published_at) }}</small>
+                      <span class="directory-platform"><img v-if="platformIcons[task.platform]" :src="platformIcons[task.platform]" alt="" />{{ platformInfo(task.platform)?.name || task.platform }}<template v-if="task.account_label"> · {{ task.account_label }}</template></span>
                     </div>
                   </div>
                 </th>
@@ -2296,11 +2720,11 @@ onUnmounted(() => {
                     <WorkCoverImage :url="work.cover_url" class="imported-work-cover">
                       <span class="imported-work-cover imported-work-fallback"><img v-if="platformIcons[work.platform]" :src="platformIcons[work.platform]" alt="" /></span>
                     </WorkCoverImage>
-                    <div><div>{{ work.title }}</div><span class="directory-platform"><img v-if="platformIcons[work.platform]" :src="platformIcons[work.platform]" alt="" />{{ platformInfo(work.platform)?.name || work.platform }} · {{ work.account_label }}</span></div>
+                    <div><div>{{ work.title }}</div><small v-if="work.published_at">发布 {{ formatTime(work.published_at) }}</small><span class="directory-platform"><img v-if="platformIcons[work.platform]" :src="platformIcons[work.platform]" alt="" />{{ platformInfo(work.platform)?.name || work.platform }} · {{ work.account_label }}</span></div>
                   </div>
                 </th>
                 <td v-for="key in metricNames" :key="key" role="cell" class="metric-column compact-metric" :data-label="metricLabels[key]">{{ work[key]?.toLocaleString('zh-CN') ?? '—' }}</td>
-                <td role="cell" class="work-observed compact-primary">{{ formatTime(work.observed_at) }}<span>平台自动采集</span></td>
+                <td role="cell" class="work-observed compact-primary">{{ formatTime(work.observed_at) }}<span>{{ metricSource(work) }}</span></td>
                 <td v-if="showWorkActions" role="cell" class="compact-actions">
                   <div class="directory-actions">
                     <a v-if="work.url" class="work-action-button" :href="work.url" target="_blank" rel="noopener noreferrer">打开视频</a>
@@ -2368,6 +2792,7 @@ onUnmounted(() => {
               </td>
               <td role="cell" data-label="平台登录">
                 <span class="account-login-state" :data-state="savedAccountStatus(account)" :title="savedAccountStatus(account) === 'last_logged_in' ? '上次检查时已登录，打开后台可确认当前状态' : ''"><i aria-hidden="true"></i>{{ accountLabels[savedAccountStatus(account)] }}</span>
+                <small v-if="hasAccountConflict(account)" class="account-isolated-status">请切换正确的登录账号或修改登记 ID。保留一条对应的账号记录。</small>
                 <small v-if="account.id !== 'default-' + platform.id && accountConnections[account.id] !== undefined" class="account-isolated-status">
                   独立助手{{ accountConnections[account.id] ? '已连接' : '未连接' }}
                 </small>
@@ -2396,7 +2821,10 @@ onUnmounted(() => {
         <label class="field">标题<input v-model="copyEdit.draft.title" required maxlength="100" :disabled="!!pending" /></label>
         <label class="field">简介<textarea v-model="copyEdit.draft.description" rows="5" maxlength="2000" :disabled="!!pending" /></label>
         <template v-if="copyEdit.task.native_schedule_at">
-          <label class="field">预约时间<input v-model="copyEdit.publishAt" type="datetime-local" required :disabled="!!pending" /></label>
+          <label class="field">预约时间<input v-model="copyEdit.publishAt" type="datetime-local" :step="(copyScheduleRule?.step_minutes ?? 1) * 60" required :disabled="!!pending" /></label>
+          <p v-if="copyScheduleError" class="field-error" role="status">{{ copyScheduleError }}
+            <button v-if="copyScheduleRule" type="button" class="text-button" :disabled="!!pending" @click="copyEdit.publishAt = suggestedPublishTime([copyScheduleRule], copyEdit.publishAt)">使用建议时间</button>
+          </p>
           <p class="publish-help">按浏览器时区（{{ publishTimeZone }}）设置。保存后需重新同步，才会提交预约。</p>
         </template>
         <p v-else-if="copyEdit.task.platform_sync?.status === 'ready'" class="publish-help">保存后，重新同步才能把新版文案填到官方发布页。</p>

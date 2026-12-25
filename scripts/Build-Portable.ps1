@@ -33,7 +33,7 @@ try {
     Copy-Tree (Join-Path $root 'browser-extension\extension') (Join-Path $package 'browser-extension\extension')
     Copy-Item -LiteralPath 'browser-extension\LICENSE' -Destination (Join-Path $package 'browser-extension\LICENSE')
     New-Item -ItemType Directory -Path (Join-Path $package 'scripts') | Out-Null
-    Copy-Item -LiteralPath 'scripts\open-account-ego.mjs', 'scripts\Select-EgoExtensionFolder.ps1', 'scripts\Show-EgoAccountSpace.ps1', 'scripts\start-portable.mjs', 'scripts\Search-WeChatLeads.ps1' -Destination (Join-Path $package 'scripts')
+    Copy-Item -LiteralPath 'scripts\open-account-ego.mjs', 'scripts\creator-maintenance-ego.mjs', 'scripts\Select-EgoExtensionFolder.ps1', 'scripts\Show-EgoAccountSpace.ps1', 'scripts\start-portable.mjs', 'scripts\Search-WeChatLeads.ps1' -Destination (Join-Path $package 'scripts')
     Copy-Item -LiteralPath 'scripts\Start-Workbench.cmd' -Destination (Join-Path $package '启动工作台.cmd')
 
     $pythonRuntime = Join-Path $package 'runtime\python'

@@ -35,7 +35,9 @@
           type: "WORKBENCH_SYNC_PROGRESS",
           attemptId: task.workbenchAttempt,
           patch,
-        }).catch(() => {}) : sendRuntimeMessage({
+        }).catch(error => {
+          if (patch.enterEditor) throw error;
+        }) : sendRuntimeMessage({
           type: "CONTENT_STATUS",
           platformId,
           patch,
@@ -191,18 +193,18 @@
       if (!preview) return false;
       // Compare the crop shown by the official card, retaining the same
       // pixel thresholds. Only use the displayed aspect ratio for cover-fit.
-      const style = getComputedStyle(preview);
-      const box = preview.getBoundingClientRect();
-      const ratio = box.width / box.height;
-      const usesCenterCover = preview.tagName === "IMG"
-        ? style.objectFit === "cover" && style.objectPosition === "50% 50%"
-        : style.backgroundSize === "cover" && style.backgroundPosition === "50% 50%";
+      const style = preview && getComputedStyle(preview);
+      const box = preview?.getBoundingClientRect();
+      const ratio = box && box.width / box.height;
+      const usesCenterCover = style && (preview.tagName === "IMG"
+        ? style.objectFit === "cover" && ["50% 50%", "center", "center center"].includes(style.objectPosition)
+        : style.backgroundSize === "cover" && ["50% 50%", "center", "center center"].includes(style.backgroundPosition));
       const fittedRatio = usesCenterCover && Math.abs(ratio / expected.ratio - 1) <= 0.05 ? expected.ratio : undefined;
       const rendered = fittedRatio ? await sampleCoverImage(actual, { ratio: fittedRatio }) : observed;
       if (compareCoverSamples(expected, rendered)) return true;
       if (Math.abs(expected.ratio / rendered.ratio - 1) > 0.05) return false;
       // The saver can trim a small border while preserving the ratio.
-      for (const inset of [0.025, 0.05]) {
+      for (const inset of [0.025, 0.05, 0.075]) {
         if (compareCoverSamples(await sampleCoverImage(file, { inset }), rendered) ||
             compareCoverSamples(expected, await sampleCoverImage(actual, { ratio: fittedRatio, inset }))) return true;
       }
@@ -213,15 +215,17 @@
       const candidates = () => [findImage()].flat().filter(node => node && isVisible(node));
       const comparisons = new Map();
       let readError;
-      for (let attempt = 0; attempt < 5; attempt++) {
+      const attempts = task.publishPlatform === "douyin" ? 10 : 5;
+      for (let attempt = 0; attempt < attempts; attempt++) {
         for (const node of candidates()) {
           const kind = node.tagName === "IMG" ? "image" : "background";
+          if (kind === "image" && (node.complete === false || node.naturalWidth === 0)) continue;
           const source = () => kind === "image" ? node.currentSrc || node.src : getComputedStyle(node).backgroundImage;
           const signature = source();
           const url = kind === "image" ? signature : signature?.match(/^url\(["']?(.*?)["']?\)$/)?.[1];
           if (!url) continue;
           try {
-            const preview = task.publishPlatform === "douyin" ? node : undefined;
+            const preview = ["douyin", "xiaohongshu"].includes(task.publishPlatform) ? node : undefined;
             const box = preview?.getBoundingClientRect();
             const style = preview && getComputedStyle(preview);
             const key = preview ? [url, box.width, box.height, style.objectFit, style.objectPosition,
@@ -236,7 +240,7 @@
             continue;
           }
         }
-        if (attempt < 4) await sleep(650);
+        if (attempt + 1 < attempts) await sleep(650);
       }
       throw readError ?? new Error("平台保存的封面与所选图片无法核对一致");
     }
@@ -246,7 +250,7 @@
       let lastValue = null;
 
       while (Date.now() - started < timeout) {
-        lastValue = callback();
+        lastValue = await callback();
         if (lastValue) {
           return lastValue;
         }
@@ -371,6 +375,7 @@
         dialogOnly = false,
         inputSelector = "",
         rootSelector = "",
+        findInput,
         beforeAssign,
       } = {},
     ) {
@@ -382,6 +387,7 @@
       };
       const resolveInput = () => {
         const currentRoot = resolveRoot();
+        if (findInput) return currentRoot ? findInput(currentRoot) : null;
         if (inputSelector) {
           return findFileInputBySelector(inputSelector, currentRoot) || findFileInputBySelector(inputSelector, document);
         }
@@ -406,8 +412,6 @@
         });
       }
 
-      const dataTransfer = new DataTransfer();
-      dataTransfer.items.add(file);
       if (beforeAssign) {
         if (!input.isConnected) throw new Error("上传控件已切换");
         await beforeAssign(input);
@@ -416,9 +420,17 @@
           if (!input?.isConnected || input.files?.length) throw new Error("上传控件已切换");
         }
       }
+      // The WeChat editor lives inside a Wujie iframe. Its image loader can
+      // reject a File constructed in the parent window even with valid bytes.
+      const view = input.ownerDocument?.defaultView ?? window;
+      const upload = file instanceof view.File ? file : new view.File([file], file.name, {
+        type: file.type, lastModified: file.lastModified,
+      });
+      const dataTransfer = new view.DataTransfer();
+      dataTransfer.items.add(upload);
       input.files = dataTransfer.files;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
+      input.dispatchEvent(new view.Event("input", { bubbles: true }));
+      input.dispatchEvent(new view.Event("change", { bubbles: true }));
       return input;
     }
 

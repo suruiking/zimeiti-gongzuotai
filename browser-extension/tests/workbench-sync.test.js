@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import {
-  checkWorkbenchPublishStatus, coverMediaType, coverPreviewUrl, getWorkbenchChunk, hasWorkbenchSync, reportWorkbenchProgress, startWorkbenchSync,
+  checkWorkbenchPublishStatus, checkWorkbenchTarget, coverMediaType, coverPreviewUrl, getWorkbenchChunk, hasWorkbenchSync, reportWorkbenchProgress, startWorkbenchSync,
 } from "../extension/workbench-sync.js";
 import { readWechatCreatorAccount, verifyPublisherAccount, withTabEditRetry } from "../extension/workbench-accounts.js";
 
@@ -112,6 +112,9 @@ test("retry readback distinguishes missing work from a failed account check and 
   });
 
   assert.equal((await checkWorkbenchPublishStatus(taskId, page)).pending, true);
+  assert.equal(patches.at(-1).body.completed, false);
+  rows = [{ title: "unrelated", id: "BV1111111111" }];
+  assert.equal((await checkWorkbenchPublishStatus(taskId, page)).pending, true);
   assert.equal(patches.at(-1).body.completed, true);
   assert.equal(patches.at(-1).body.attempt_id, attemptId);
   identity = "wrong-account";
@@ -122,7 +125,7 @@ test("retry readback distinguishes missing work from a failed account check and 
   assert.equal((await checkWorkbenchPublishStatus(taskId, page)).pending, false);
   assert.match(patches.at(-1).url, /extension-publish-status$/);
   assert.equal(patches.at(-1).body.work_id, "BV1234567890");
-  assert.equal(removed, 3);
+  assert.equal(removed, 4);
 });
 
 test("Douyin and WeChat synchronize independently in one account window", async (t) => {
@@ -161,18 +164,39 @@ test("Douyin and WeChat synchronize independently in one account window", async 
   await startWorkbenchSync(douyinId, page, run, "douyin");
   assert.equal(releases.size, 2);
 
-  const patch = { status: "filling", message: "正在填写标题" };
+  const activated = [];
+  chrome.tabs = { update: async id => activated.push(id) };
+  const patch = { status: "filling", message: "正在填写标题", enterEditor: true };
   await assert.rejects(reportWorkbenchProgress(douyinId, patch, { tab: { id: 11 }, frameId: 0 }), /无法读取/);
   await reportWorkbenchProgress(douyinId, patch, { tab: { id: 10 }, frameId: 0 });
+  const waiting = reportWorkbenchProgress(wechatId, patch, { tab: { id: 11 }, frameId: 0 });
+  await setImmediate();
+  assert.deepEqual(activated, [10]);
   releases.get(douyinId)({ message: "已填好抖音" });
+  await waiting;
+  assert.deepEqual(activated, [10, 11]);
+  const sender = { tab: { id: 11 }, frameId: 0 };
+  const session = checkWorkbenchTarget(wechatId, sender);
+  session.uploadStarted = true;
+  await reportWorkbenchProgress(wechatId, { handoffWaiting: true }, sender);
+  assert.equal(session.editorTurn, null);
+  // The later acknowledgement is idempotent; the cover phase can rejoin.
+  await reportWorkbenchProgress(wechatId, { videoAccepted: true }, sender);
+  assert.equal(session.editorTurn, null);
+  await reportWorkbenchProgress(wechatId, { enterEditor: true }, sender);
+  assert.deepEqual(activated, [10, 11, 11]);
   await setImmediate();
   assert.equal(hasWorkbenchSync(), true);
   releases.get(wechatId)({ message: "已填好视频号" });
   await setImmediate();
   assert.equal(hasWorkbenchSync(), false);
   assert.deepEqual(requests.map(({ attempt_id, status, message }) => [attempt_id, status, message]), [
+    [douyinId, "syncing", "正在等待其他平台完成封面和表单设置"],
     [douyinId, "syncing", "正在填写标题"],
-    [douyinId, "ready", "已填好抖音"],
+    [wechatId, "syncing", "正在等待其他平台完成封面和表单设置"],
+    [douyinId, "cover_pending", "封面待确认。请打开原发布页核对实际封面。"],
+    [wechatId, "syncing", "正在填写标题"],
+    [wechatId, "syncing", "正在等待其他平台完成封面和表单设置"],
     [wechatId, "ready", "已填好视频号"],
   ]);
 });
@@ -272,4 +296,114 @@ for (const platform of ["douyin", "bilibili", "wechat"]) test(`${platform} waits
   await setImmediate();
   assert.equal(requests.some(([url]) => url.endsWith("/dispatch")), false);
   assert.equal(requests.find(([, method]) => method === "PATCH")[2].status, "cover_pending");
+});
+
+for (const outcome of ["immediate", "scheduled", "declaration rejected"]) {
+  test(`Bilibili manual ${outcome} sync fills the declaration and never submits`, async t => {
+    const taskId = "a".repeat(32);
+    const declaration = "内容含营销信息";
+    const scheduled = outcome === "scheduled";
+    const editorActions = [];
+    let result;
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      assert.equal(url.endsWith("/dispatch"), false);
+      if (options.method === "POST") {
+        assert.equal(options.headers["X-Zolytech-Bilibili-Manual-Declaration"], "1");
+        return Response.json({ platform: "bilibili", attempt_id: taskId, publish_mode: "manual",
+          publish_account_id: "owner", bilibili_declaration: declaration,
+          ...(scheduled ? { native_schedule_at: "2026-12-24T12:35:00+08:00" } : {}),
+          asset: { id: "b".repeat(32), filename: "video.mp4", size: 2 } });
+      }
+      result = JSON.parse(options.body);
+      return Response.json({ ok: true });
+    });
+    globalThis.chrome = {
+      storage: { local: { get: async () => ({}) } },
+      scripting: { executeScript: async ({ target, func, args }) => {
+        assert.deepEqual(target, { tabId: 10, frameIds: [0] });
+        if (func.name === "inspectOfficialEditor") return [{ result: { editor: true } }];
+        editorActions.push(func.name);
+        if (func.name === "configurePlatformSchedule") {
+          assert.equal(args[0], "bilibili");
+          return [{ result: true }];
+        }
+        assert.equal(func.name, "configureBilibiliDeclaration");
+        assert.deepEqual(args, [declaration]);
+        return [{ result: outcome !== "declaration rejected" }];
+      } },
+    };
+    t.after(() => { delete globalThis.chrome; });
+    const run = async (task, _, { setTarget }) => {
+      assert.equal(task.publishAccountId, "");
+      setTarget(10, 0);
+      return {};
+    };
+    await startWorkbenchSync(taskId, { url: "http://127.0.0.1:8000/", frameId: 0 }, run, "bilibili");
+    await setImmediate();
+    assert.deepEqual(editorActions, scheduled
+      ? ["configurePlatformSchedule", "configureBilibiliDeclaration"] : ["configureBilibiliDeclaration"]);
+    assert.equal(result.status, "ready");
+    assert.match(result.message, outcome === "declaration rejected" ? /创作声明未填好/ : /创作声明已填好/);
+  });
+}
+
+test("WeChat automatic publish carries both custom covers through the final inspection", async t => {
+  const taskId = "a".repeat(32);
+  const requests = [];
+  const inspections = [];
+  const resumed = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    requests.push([url, options.method, options.body && JSON.parse(options.body)]);
+    if (options.method === "POST" && !url.endsWith("/dispatch")) {
+      assert.equal(options.headers["X-Zolytech-Wechat-Cover-Verify"], "1");
+      return Response.json({
+      platform: "wechat", attempt_id: taskId, title: "测试标题", description: "测试正文",
+      asset: { id: "b".repeat(32), filename: "video.mp4", size: 2 },
+      cover: { id: "c".repeat(32), filename: "cover.jpg", size: 2 },
+      secondary_cover: { id: "d".repeat(32), filename: "share.jpg", size: 2 },
+      cover_target: "wechat_profile", cover_orientation: "portrait", publish_mode: "automatic", publish_account_id: "owner",
+      });
+    }
+    return Response.json({ ok: true });
+  });
+  globalThis.chrome = {
+    storage: { local: { get: async () => ({}) } },
+    tabs: {
+      get: async id => ({ id, status: "complete", url: "https://channels.weixin.qq.com/platform/post/create" }),
+      update: async (id, options) => {
+        resumed.push([id, options.active]);
+        return { id };
+      },
+    },
+    scripting: { executeScript: async ({ func, args }) => {
+      if (func.name !== "inspectPlatformVideo") return [{ result: { status: "logged_in", id: "owner" } }];
+      inspections.push(args[0]);
+      assert.equal(args[0].coverId, "c".repeat(32));
+      assert.equal(args[0].secondaryCoverId, "d".repeat(32));
+      assert.equal(args[0].coverTarget, "wechat_profile");
+      assert.equal(args[0].coverProof.signature, "profile");
+      assert.equal(args[0].secondaryCoverProof.signature, "share");
+      if (!args[0].click) return [{ result: { editor: "editor" } }];
+      assert.ok(requests.some(([url]) => url.endsWith("/dispatch")));
+      return [{ result: { accepted: true, receipts: [] } }];
+    } },
+  };
+  t.after(() => { delete globalThis.chrome; });
+  const run = async (task, _, { setTarget }) => {
+    assert.equal(task.cover.id, "c".repeat(32));
+    assert.equal(task.secondaryCover.id, "d".repeat(32));
+    assert.equal(task.coverTarget, "wechat_profile");
+    setTarget(10, 0);
+    checkWorkbenchTarget(taskId, { tab: { id: 10 }, frameId: 0 }).uploadStarted = true;
+    const sender = { tab: { id: 10 }, frameId: 0 };
+    await reportWorkbenchProgress(taskId, { resumePreview: true }, sender);
+    await reportWorkbenchProgress(taskId, { resumePreview: true }, sender);
+    assert.deepEqual(resumed, [[10, true]]);
+    return { coverProof: { kind: "image", signature: "profile" }, secondaryCoverProof: { kind: "image", signature: "share" } };
+  };
+  await startWorkbenchSync(taskId, { url: "http://127.0.0.1:8000/", frameId: 0 }, run, "wechat");
+  await setImmediate();
+  assert.deepEqual(inspections.map(item => item.click), [false, true]);
+  const result = requests.find(([, method]) => method === "PATCH")[2];
+  assert.equal(result.status, "submitted");
 });

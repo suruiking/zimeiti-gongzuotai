@@ -1,3 +1,5 @@
+import { prepareBilibiliCreatorTab } from "./workbench-accounts.js";
+
 const workbenchOrigins = new Set(["http://127.0.0.1:8000", "http://127.0.0.1:5173"]);
 const creatorOrigins = {
   x: "https://x.com",
@@ -33,6 +35,7 @@ export async function openOfficialEditor(taskId, sender) {
   if (!response.ok) throw new Error(task.detail || "无法读取发布任务");
   const creator = creatorOrigins[task.platform];
   if (!creator) throw new Error("此平台没有可找回的发布编辑页");
+  if (task.platform === "bilibili") await prepareBilibiliCreatorTab();
   const key = storageKey(origin, taskId);
   const { [key]: saved } = await chrome.storage.session.get(key);
   if (saved?.attemptId === task.attempt_id) {
@@ -102,7 +105,10 @@ export function inspectOfficialEditor(platform, expected) {
   const titles = visible(config[2]);
   const descriptions = visible(config[3]);
   if (titles.length !== 1 || descriptions.length !== 1) return false;
-  if (platform === "wechat" && !visible(".video-content video").some(node => node.currentSrc || node.src)) return false;
+  if (platform === "wechat" && !visible(".video-content video").some(node => node.currentSrc || node.src)) {
+    const uploading = !expected && visible(".video-content, .video-uploading").some(node => node.innerText?.includes("取消上传"));
+    if (!uploading) return false;
+  }
   if (!expected) return true;
   const normalized = value => String(value ?? "").normalize("NFC").replace(/[\s\u200B\uFEFF]+/gu, "");
   let description = descriptions[0].innerText;

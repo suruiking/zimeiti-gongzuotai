@@ -1,9 +1,9 @@
 const config = globalThis.workbenchMaintenanceConfig;
-const name = "Workbench background " + (config.key || "default");
+const baseName = "Workbench background " + (config.key || "default");
 // Never claim a Space that was left open or taken over by the user.
-if ((await listTaskSpaces()).some(space => space.name === name)) {
-  throw new Error("Background Space is already in use");
-}
+const occupied = new Set((await listTaskSpaces()).map(space => space.name));
+let name = baseName;
+for (let index = 2; occupied.has(name); index++) name = baseName + " " + index;
 const task = await createTaskSpace(name, { profileId: config.profile });
 try {
   const page = task.page("p1");
@@ -36,6 +36,7 @@ try {
     assistant.extensionVersion === config.version && assistant.backgroundMaintenance;
   let assistant = await request("ping", 3000);
   if (!ready(assistant)) {
+    if (!config.allowReload) throw new Error("Cannot reload the assistant during a publish job");
     const manager = await task.newPage();
     try {
       await manager.goto("chrome://extensions/");

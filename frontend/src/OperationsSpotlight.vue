@@ -1,20 +1,22 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import WorkCoverImage from './WorkCoverImage.vue'
 import PublishThumbnail from './PublishThumbnail.vue'
 import { platformIcons } from './platformIcons'
 
-type Metric = { views: number | null; likes: number | null; comments: number | null; shares: number | null }
+type Metric = { observed_at: string; views: number | null; likes: number | null; comments: number | null; shares: number | null }
 type Entry = {
   batchId: string; assetId: string; coverUrl?: string; coverId?: string; date: string; publishedAt?: string; scheduledAt?: string; confirmedSchedule?: string;
   state: string; status: string; metricsId: string;
-  work: { id: string; title: string; platform: string }
+  work: { id: string; account_id?: string; title: string; platform: string }
 }
 const props = defineProps<{
+  accounts: { id: string; checked_at: string }[]; collecting: boolean;
   entries: Entry[]; metrics: Record<string, Metric>; platforms: { id: string; name: string }[];
 }>()
 defineEmits<{ records: []; details: [id: string] }>()
 const selection = ref('')
+watch(() => props.collecting, active => { if (active) selection.value = '' })
 const format = (value: number | null) => value === null ? '—' : value.toLocaleString('zh-CN')
 const sum = (values: number[]) => values.reduce((total, n) => total + n, 0)
 const dateText = (value: string) => {
@@ -57,6 +59,7 @@ function chipState(row: Entry, now: number) {
 
 const groups = computed(() => {
   const now = Date.now()
+  const lastCheck = new Map(props.accounts.map(a => [a.id, Date.parse(a.checked_at)]))
   const map = new Map<string, Entry[]>()
   for (const entry of props.entries) {
     const key = entry.batchId ? 'batch:' + entry.batchId : 'external:' + entry.work.id
@@ -68,14 +71,18 @@ const groups = computed(() => {
     const first = rows[0]!
     const published = rows.filter(row => row.state === 'published')
     const notDone = rows.filter(row => !['published','cancelled','deleted'].includes(row.state))
-    const scheduledAt = notDone.map(row => row.scheduledAt || '').filter(Boolean).sort()[0] ?? ''
     const publishedAt = published.map(row => row.publishedAt || '').filter(Boolean).sort().at(-1) ?? ''
-    const date = scheduledAt || publishedAt || first.date
+    const date = publishedAt || first.date
     const pending = notDone.length
     const tone = rows.some(row => chipState(row, now).tone === 'alert') ? 'warn' :
-      pending ? (scheduledAt ? 'scheduled' : 'pending') : published.length === rows.length ? 'done' : 'pending'
-    const status = rows.every(row => row.state === 'deleted') ? '平台已删除' : tone === 'warn' ? '需要核对' : pending ? (scheduledAt ? '发布计划' : '发布处理中') : published.length === rows.length ? '已发布' : '发布任务'
+      pending ? 'pending' : published.length === rows.length ? 'done' : 'pending'
+    const status = rows.every(row => row.state === 'deleted') ? '平台已删除' : tone === 'warn' ? '需要核对' : pending ? '部分已发布' : published.length === rows.length ? '已发布' : '发布任务'
     const readings = published.flatMap(row => props.metrics[row.metricsId] ?? [])
+    const observed = readings.map(m => m.observed_at).filter(Boolean).sort().at(-1)
+    const stale = published.filter(row => {
+      const snapshot = props.metrics[row.metricsId]
+      return snapshot && Date.parse(snapshot.observed_at) < (lastCheck.get(row.work.account_id || '') ?? 0)
+    }).length
     const withViews = readings.filter(metric => metric.views !== null)
     const total = withViews.length ? sum(withViews.map(metric => metric.views!)) : null
     const interactions = readings.filter(metric => metric.likes !== null && metric.comments !== null && metric.shares !== null)
@@ -95,19 +102,15 @@ const groups = computed(() => {
         views:counts.length ? format(sum(counts)) : '', hint }
     })
     return {
-      id, rows, first, published:published.length, pending, scheduledAt, publishedAt, date, status, tone,
-      timeLabel: scheduledAt ? '计划 ' + dateText(scheduledAt) : publishedAt ? '发布 ' + dateText(publishedAt) :
+      id, rows, first, published:published.length, pending, observed, stale, publishedAt, date, status, tone,
+      timeLabel: publishedAt ? '发布 ' + dateText(publishedAt) :
         first.batchId ? '创建 ' + dateText(first.date) : '发布时间待核对',
       total, interactionTotal, rate, measured:withViews.length, interacted:interactions.length,
       compared:comparable.length, chips,
     }
   })
-  const isUpcoming = (group: typeof result[number]) => group.pending > 0 && Date.parse(group.scheduledAt) > now
-  const plans = result.filter(isUpcoming)
-    .sort((a,b) => Date.parse(a.scheduledAt) - Date.parse(b.scheduledAt)).slice(0,2)
-  const recent = result.filter(group => !isUpcoming(group))
-    .sort((a,b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0)).slice(0,4)
-  return [...plans, ...recent]
+  return result.filter(group => group.published > 0)
+    .sort((a,b) => (Date.parse(b.date) || 0) - (Date.parse(a.date) || 0)).slice(0,6)
 })
 const current = computed(() => groups.value.find(group => group.id === selection.value) ?? groups.value[0])
 const missingCover = ref('')
@@ -124,7 +127,7 @@ const missingCover = ref('')
       <div class="spotlight-tabs" role="group" aria-label="近期与计划作品">
         <button v-for="group in groups" :key="group.id" type="button" :aria-pressed="current.id === group.id"
           :title="group.first.work.title + ' · ' + group.timeLabel" @click="selection = group.id">
-          <i :data-tone="group.tone"></i>{{ group.scheduledAt ? '计划 ' : !group.first.batchId && !group.publishedAt ? '采集 ' : '' }}{{ dateText(group.date) }}
+          <i :data-tone="group.tone"></i>{{ !group.first.batchId && !group.publishedAt ? '采集 ' : '' }}{{ dateText(group.date) }}
         </button>
       </div>
       <div class="spotlight-content">
@@ -143,7 +146,10 @@ const missingCover = ref('')
         <div class="spotlight-info">
           <div class="spotlight-state"><i :data-tone="current.tone"></i>{{ current.status }} <span>{{ current.published }}/{{ current.rows.length }} 项已发布</span></div>
           <h3 :title="current.first.work.title">{{ current.first.work.title || '未命名作品' }}</h3>
-          <p class="spotlight-time">{{ current.timeLabel }}</p>
+          <p class="spotlight-time">{{ current.timeLabel }}
+            <template v-if="current.observed"> · 最近快照 {{ dateText(current.observed) }}</template>
+            <template v-if="current.stale"> · {{ current.stale }} 项沿用历史数据</template>
+          </p>
           <div class="spotlight-platforms">
             <span v-for="chip in current.chips" :key="chip.id" :data-state-tone="chip.tone" :title="chip.label + ' · ' + chip.hint">
               <img v-if="platformIcons[chip.id]" :src="platformIcons[chip.id]" alt="">
@@ -159,7 +165,7 @@ const missingCover = ref('')
         </div>
       </div>
     </template>
-    <p v-else class="spotlight-empty">发布或同步作品后，可在这里查看最新表现。</p>
+    <p v-else class="spotlight-empty">{{ collecting ? '正在读取平台作品…' : '当前范围暂无作品，可切换平台或查看历史数据。' }}</p>
   </section>
 </template>
 

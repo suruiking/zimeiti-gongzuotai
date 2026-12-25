@@ -154,8 +154,8 @@ main.shell :is(.page-heading, .directory-heading, .publish-header, .lead-heading
 }
 .shell .account-login-state[data-state="logged_in"] { background: #eaf5ef; color: #216346; }
 .shell .account-login-state[data-state="needs_login"] { background: #fff2dc; color: #78480e; }
-.shell .account-login-state[data-state="wrong_account"] { background: #fbe9e5; color: #923e32; }
-.shell .account-login-state[data-state="wrong_account"] i { background: #b64c3c; }
+.shell .account-login-state:is([data-state="wrong_account"], [data-state="duplicate_account"]) { background: #fbe9e5; color: #923e32; }
+.shell .account-login-state:is([data-state="wrong_account"], [data-state="duplicate_account"]) i { background: #b64c3c; }
 .shell .ragflow-settings { display: grid; gap: 12px; }
 .shell :is(.ragflow-heading, .ragflow-selection) { margin: 0; }
 .shell .ragflow-selection { padding-top: 12px; border-top: 1px solid var(--line); }

@@ -12,6 +12,7 @@ from .services import DATA
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE_FILE = DATA / 'ego-account-profiles.json'
 LOCK = Lock()
+PUBLISH_WORKER_REVISION = "7"
 
 
 def ego_cli():
@@ -82,6 +83,7 @@ def open_ego_account(key, port, destination, studio='', contact_url='', backgrou
                   'destination': destination, 'studio': studio, 'contact': contact_url,
                   'background': background,
                   'powershell': shutil.which('powershell.exe'),
+                  'publishRevision': int(PUBLISH_WORKER_REVISION),
                   'version': json.loads((ROOT / 'browser-extension/extension/manifest.json').read_text(encoding='utf-8'))['version']}
         script = (ROOT / 'scripts/open-account-ego.mjs').as_uri()
         result = ego_run(['nodejs', '-e', f'globalThis.workbenchAccountConfig={json.dumps(config, ensure_ascii=False)}; await import({json.dumps(script)})'], 40)
@@ -90,14 +92,18 @@ def open_ego_account(key, port, destination, studio='', contact_url='', backgrou
             return 'WORKBENCH_EGO_FOREGROUND' in output
         if 'WORKBENCH_EGO_MISSING_PROFILE' in output:
             raise HTTPException(409, '绑定的 ego lite 账号配置不存在，请恢复该浏览器配置。')
+        if 'WORKBENCH_EGO_ACCOUNT_IN_USE' in output:
+            raise HTTPException(409, '账号窗口正在由用户操作或有浏览器提示，请处理窗口提示后重试同步。')
         with (DATA / 'account-browser.log').open('a', encoding='utf-8') as log:
             log.write(output[-3000:] + '\n')
         if 'WORKBENCH_EGO_INSTALL_FAILED' in output:
             raise HTTPException(503, '同步助手自动安装未完成。请关闭遗留的扩展安装对话框，然后点击此账号的「打开检查」重试。')
+        if 'WORKBENCH_EGO_UPGRADE_FAILED' in output:
+            raise HTTPException(503, '同步助手未完成升级或未接入新版队列。请在账号管理打开检查，再重试同步。')
         raise HTTPException(503, 'ego lite 同步助手未连接，请检查对应账号配置后重试。')
 
 
-def run_ego_maintenance(key, port, collect_metrics, task_ids):
+def run_ego_maintenance(key, port, collect_metrics, task_ids, *, allow_reload=True):
     with LOCK:
         if key:
             profiles = json.loads(PROFILE_FILE.read_text(encoding='utf-8')) if PROFILE_FILE.exists() else {}
@@ -108,7 +114,7 @@ def run_ego_maintenance(key, port, collect_metrics, task_ids):
         raise HTTPException(409, '请先在账号管理打开此账号，完成同步助手连接。')
     config = {
         'key': key, 'profile': profile, 'origin': f'http://127.0.0.1:{port}',
-        'collectMetrics': collect_metrics, 'taskIds': task_ids,
+        'collectMetrics': collect_metrics, 'taskIds': task_ids, 'allowReload': allow_reload,
         'version': json.loads((ROOT / 'browser-extension/extension/manifest.json').read_text(encoding='utf-8'))['version'],
     }
     script = (ROOT / 'scripts/creator-maintenance-ego.mjs').as_uri()

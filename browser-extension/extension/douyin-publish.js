@@ -93,14 +93,58 @@ export async function publishDouyinVideo(tabId, task, armDispatch) {
   return { status: "uncertain", message: "没有取得与本次视频匹配的抖音回执，请先查看作品管理。" };
 }
 
+export async function prepareDouyinSchedule(tabId, scheduledAt) {
+  const [{ result } = {}] = await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [0] }, world: "MAIN", func: inspectDouyinEditor,
+    args: [{ scheduledAt, setSchedule: true, scheduleOnly: true }],
+  });
+  return result?.scheduled === true;
+}
+
 // Runs in the official editor. Observe the native submission; never issue a platform publish request here.
 export async function inspectDouyinEditor({ title, description, topics = [], attemptId, click, videoId,
-  scheduledAt, setSchedule = false, coverId, coverOrientation, coverProof, secondaryCoverId, secondaryCoverProof }) {
+  scheduledAt, setSchedule = false, scheduleOnly = false, coverId, coverOrientation, coverProof, secondaryCoverId, secondaryCoverProof }) {
   const origin = "https://creator.douyin.com";
   const blocked = (reason, waiting = false) => ({ reason, waiting: !click && waiting, notClicked: !!click });
   if (location.origin !== origin || location.pathname !== "/creator-micro/content/post/video") return blocked("未找到抖音视频发布页。");
   const visible = element => !!element?.getClientRects().length && !element.closest('[hidden],[inert],[aria-hidden="true"]') &&
     getComputedStyle(element).visibility === "visible";
+  const squash = text => String(text ?? "").normalize("NFC").replace(/[\s\u200B\uFEFF]+/gu, "");
+  const labels = [...document.querySelectorAll("label")].filter(visible);
+  const isChecked = label => label?.hasAttribute("data-checked")
+    ? label.getAttribute("data-checked") === "true" : Boolean(label?.querySelector("input:checked"));
+  const selected = name => labels.some(label => squash(label.innerText) === name && isChecked(label));
+  const when = scheduledAt ? new Date(scheduledAt) : null;
+  if (when) {
+    const delay = when.getTime() - Date.now();
+    if (!Number.isFinite(delay) || delay < 7200000 || delay > 14 * 86400000 || when.getSeconds() || when.getMilliseconds()) {
+      return blocked("抖音定时发布需选 2 小时后至 14 天内的时间。");
+    }
+    const modes = labels.filter(label => squash(label.innerText) === "定时发布");
+    if (modes.length !== 1) return blocked("未找到抖音的定时发布选项。");
+    const [mode] = modes;
+    const dateFields = () => [...document.querySelectorAll('input[placeholder="日期和时间"][format="yyyy-MM-dd HH:mm"]')]
+      .filter(visible);
+    const pad = number => String(number).padStart(2, "0");
+    const dateText = `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())}`;
+    if (setSchedule) {
+      if (!isChecked(mode)) mode.click();
+      for (let i = 0; i < 10 && !dateFields().length; i++) await new Promise(resolve => setTimeout(resolve, 80));
+      const inputs = dateFields();
+      if (inputs.length !== 1 || inputs[0].disabled || inputs[0].readOnly) return blocked("未找到可填写的抖音预约时间。");
+      const [input] = inputs;
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, dateText);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
+      input.blur();
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    if (!isChecked(mode) || dateFields().length !== 1 || dateFields()[0].value !== dateText || selected("立即发布")) {
+      return blocked("未能核对抖音发布页的预约时间。");
+    }
+    if (scheduleOnly) return { scheduled: true };
+  }
   const coverMatches = (proof, landscape) => {
     if (!proof?.signature) return false;
     const horizontal = /横(?:版)?封面\s*4\s*[:：]\s*3/;
@@ -133,18 +177,22 @@ export async function inspectDouyinEditor({ title, description, topics = [], att
   if (missing.length) {
     return { coverPending: true, reason: `抖音${missing.join("、")}封面复核时与已核验图片不一致，请打开原发布页核对。` };
   }
-  const squash = text => String(text ?? "").normalize("NFC").replace(/[\s\u200B\uFEFF]+/gu, "");
   const fields = [...document.querySelectorAll('input[placeholder*="填写作品标题"]')].filter(visible);
   const editors = [...document.querySelectorAll('.editor-comp-publish[contenteditable="true"]')].filter(visible);
   const buttons = [...document.querySelectorAll("button")].filter(button =>
     visible(button) && button.innerText.trim() === "发布" && !button.disabled && button.getAttribute("aria-disabled") !== "true" &&
     [...button.classList].some(name => name.startsWith("primary-")));
-  const labels = [...document.querySelectorAll("label")].filter(visible);
-  const isChecked = label => label?.hasAttribute("data-checked")
-    ? label.getAttribute("data-checked") === "true" : Boolean(label?.querySelector("input:checked"));
-  const selected = name => labels.some(label => squash(label.innerText) === name && isChecked(label));
-  const occupied = [...document.querySelectorAll('[role="dialog"], .semi-modal, .dy-creator-content-modal-content')].some(visible);
-  if (occupied) return blocked("抖音打开了弹窗。");
+  const dialogs = [...document.querySelectorAll('[role="dialog"], .semi-modal, .dy-creator-content-modal-content')]
+    .filter(dialog => visible(dialog) &&
+      // The completed cover editor can remain mounted with a full-size rectangle.
+      !dialog.classList?.contains("dy-creator-content-modal-content-animate-hide") &&
+      [...dialog.getClientRects()].some(rect => rect.width > 0 && rect.height > 0));
+  if (dialogs.length) {
+    const verification = dialogs.some(dialog => /(?:安全验证|滑块验证|人机验证|短信验证|扫码登录|实名认证)/.test(dialog.innerText ?? ""));
+    return verification
+      ? blocked("抖音需要在官方页面完成验证。")
+      : blocked("抖音发布页仍有弹窗，请核对提示。", true);
+  }
   if (fields.length !== 1 || fields[0].value !== title) return blocked("无法核对本次作品标题。");
   if (editors.length !== 1) return blocked("无法核对本次作品简介。");
   const [editor] = editors;
@@ -161,36 +209,7 @@ export async function inspectDouyinEditor({ title, description, topics = [], att
     submissionCaption = editor.innerText;
   } else if (squash(editor.innerText) !== squash(description)) return blocked("无法核对本次作品简介。");
   if (!selected("公开")) return blocked("当前可见范围未选公开。");
-  const when = scheduledAt ? new Date(scheduledAt) : null;
-  if (when) {
-    const delay = when.getTime() - Date.now();
-    if (!Number.isFinite(delay) || delay < 7200000 || delay > 14 * 86400000 || when.getSeconds() || when.getMilliseconds()) {
-      return blocked("抖音定时发布需选 2 小时后至 14 天内的时间。");
-    }
-    const modes = labels.filter(label => squash(label.innerText) === "定时发布");
-    if (modes.length !== 1) return blocked("未找到抖音的定时发布选项。");
-    const [mode] = modes;
-    const dateFields = () => [...document.querySelectorAll('input[placeholder="日期和时间"][format="yyyy-MM-dd HH:mm"]')]
-      .filter(visible);
-    const pad = number => String(number).padStart(2, "0");
-    const dateText = `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())} ${pad(when.getHours())}:${pad(when.getMinutes())}`;
-    if (setSchedule) {
-      if (!isChecked(mode)) mode.click();
-      for (let i = 0; i < 10 && !dateFields().length; i++) await new Promise(resolve => setTimeout(resolve, 80));
-      const inputs = dateFields();
-      if (inputs.length !== 1 || inputs[0].disabled || inputs[0].readOnly) return blocked("未找到可填写的抖音预约时间。");
-      const [input] = inputs;
-      input.focus();
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, dateText);
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
-      input.blur();
-      await new Promise(resolve => setTimeout(resolve, 150));
-    }
-    if (!isChecked(mode) || dateFields().length !== 1 || dateFields()[0].value !== dateText || selected("立即发布")) {
-      return blocked("未能核对抖音发布页的预约时间。");
-    }
-  } else if (!selected("立即发布")) return blocked("当前发布时间未选立即发布。");
+  if (!when && !selected("立即发布")) return blocked("当前发布时间未选立即发布。");
   const pageText = document.body.innerText;
   if (/上传失败|转码失败/.test(pageText)) return blocked("抖音提示上传或转码失败。");
   if (buttons.length !== 1 || /取消上传|文件解析中/.test(pageText)) return blocked("抖音发布按钮还未就绪。", true);

@@ -1,5 +1,5 @@
 import { PLATFORM_CONFIGS, PLATFORM_ORDER } from "./shared/payload.js";
-import { openWorkbenchAccount, verifyPublisherAccount, withTabEditRetry, workbenchAccountStates } from "./workbench-accounts.js";
+import { openWechatPublisherTab, openWorkbenchAccount, prepareBilibiliCreatorTab, verifyPublisherAccount, withTabEditRetry, workbenchAccountStates } from "./workbench-accounts.js";
 import { collectCreatorMetrics } from "./creator-metrics.js";
 import { readWechatVideoMetrics } from "./workbench-metrics.js";
 import { startDouyinUploadCapture } from "./douyin-publish.js";
@@ -12,22 +12,26 @@ const TASK_KEY = "publisher.currentTask";
 const STATUS_KEY = "publisher.status";
 const FILE_PREFIX = "publisher.file";
 const WORKBENCH_PROTOCOL = 2;
+const PUBLISH_REVISION = 7;
 
 let isProcessing = false;
 let pollingQueue = false;
 const queueOrigins = new Set(["http://127.0.0.1:8000", "http://127.0.0.1:5173"]);
 let nextAccountCheck = 0;
 
+async function saveWorkbenchAccountReport(origin, profile, { accounts, identities }) {
+  await fetch(origin + "/api/accounts/login-states", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Zolytech-Worker": "1", "X-Zolytech-Profile": profile, "X-Zolytech-Browser": "ego" },
+    body: JSON.stringify({ accounts, identities }), signal: AbortSignal.timeout(4000),
+  });
+}
+
 async function reportWorkbenchAccounts(origin, profile) {
   if (Date.now() < nextAccountCheck || hasWorkbenchSync()) return;
   nextAccountCheck = Date.now() + 12000;
   try {
-    const { accounts, identities } = await workbenchAccountStates();
-    await fetch(origin + "/api/accounts/login-states", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Zolytech-Worker": "1", "X-Zolytech-Profile": profile, "X-Zolytech-Browser": "ego" },
-      body: JSON.stringify({ accounts, identities }), signal: AbortSignal.timeout(4000),
-    });
+    await saveWorkbenchAccountReport(origin, profile, await workbenchAccountStates());
   } catch (error) {
     console.warn("暂时无法更新账号登录状态", error.message);
   }
@@ -43,7 +47,8 @@ async function pollWorkbenchQueue() {
     const queueOrigin = settings["workbench.queueOrigin"] ?? "http://127.0.0.1:8000";
     if (!queueOrigins.has(queueOrigin)) return;
     const response = await fetch(queueOrigin + "/api/publish/queue-worker?include_editors=true", {
-      headers: { "X-Zolytech-Worker": "1", "X-Zolytech-Profile": profile, "X-Zolytech-Browser": "ego" },
+      headers: { "X-Zolytech-Worker": "1", "X-Zolytech-Profile": profile, "X-Zolytech-Browser": "ego",
+        "X-Zolytech-Publish-Revision": String(PUBLISH_REVISION) },
       cache: "no-store", signal: AbortSignal.timeout(4000),
     });
     await chrome.storage.session.set({ "workbench.queueStatus": { connected: response.ok, status: response.status } });
@@ -97,6 +102,7 @@ let queueTimer;
 async function configureQueueWorker() {
   const settings = await chrome.storage.local.get("workbench.backgroundQueue");
   if (settings["workbench.backgroundQueue"]) {
+    await prepareBilibiliCreatorTab().catch(error => console.warn("无法设置 B 站创作中心通知权限", error.message));
     if (!queueTimer) queueTimer = setInterval(() => void pollWorkbenchQueue(), 2500);
     if (!await chrome.alarms.get(queueAlarm)) await chrome.alarms.create(queueAlarm, { periodInMinutes: 0.5 });
     void pollWorkbenchQueue();
@@ -108,7 +114,9 @@ async function configureQueueWorker() {
 }
 chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === queueAlarm) void pollWorkbenchQueue(); });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && "workbench.backgroundQueue" in changes) void configureQueueWorker().catch(() => {});
+  if (area === "local" && ("workbench.backgroundQueue" in changes || "workbench.queueOrigin" in changes)) {
+    void configureQueueWorker().catch(() => {});
+  }
 });
 void configureQueueWorker().catch(() => {});
 
@@ -122,8 +130,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function handleMessage(message, sender) {
   switch (message?.type) {
     case "WORKBENCH_CAPABILITIES": {
-      const { "workbench.accountProfile": profile = "", "workbench.egoBound": egoBound = false } = await chrome.storage.local.get(["workbench.accountProfile", "workbench.egoBound"]);
-      return { ok: true, protocol: WORKBENCH_PROTOCOL, platforms: workbenchPlatforms(), accountStatus: true, backgroundMaintenance: true, accountProfiles: true, accountProfileDetails: true, wechatMetrics: 4, autoPublish: true, autoPublishPlatforms: automaticPublishPlatforms, parallelSync: true, officialEditor: true, mediaSync: true, extensionVersion: chrome.runtime.getManifest().version, profile, egoBound };
+      const { "workbench.accountProfile": profile = "", "workbench.egoBound": egoBound = false, "workbench.queueOrigin": queueOrigin } =
+        await chrome.storage.local.get(["workbench.accountProfile", "workbench.egoBound", "workbench.queueOrigin"]);
+      return { ok: true, protocol: WORKBENCH_PROTOCOL, platforms: workbenchPlatforms(), accountStatus: true, backgroundMaintenance: true, accountProfiles: true, accountProfileDetails: true, wechatMetrics: 4, autoPublish: true, autoPublishPlatforms: automaticPublishPlatforms, parallelSync: true, officialEditor: true, mediaSync: true, publishRevision: PUBLISH_REVISION, bilibiliManualDeclaration: true, extensionVersion: chrome.runtime.getManifest().version, profile, egoBound, queueOrigin };
     }
     case "WORKBENCH_MAINTENANCE": {
       const url = new URL(sender.url ?? "about:blank");
@@ -152,8 +161,13 @@ async function handleMessage(message, sender) {
       if (sender.frameId !== 0 || !["http://127.0.0.1:8000", "http://127.0.0.1:5173"].includes(origin)) {
         throw new Error("此页面无法访问账号管理。");
       }
-      return message.type === "WORKBENCH_ACCOUNT_OPEN"
-        ? openWorkbenchAccount(message.platform, sender.tab) : workbenchAccountStates();
+      if (message.type === "WORKBENCH_ACCOUNT_OPEN") return openWorkbenchAccount(message.platform, sender.tab);
+      const result = await workbenchAccountStates();
+      const settings = await chrome.storage.local.get(["workbench.egoBound", "workbench.queueOrigin"]);
+      if (settings["workbench.egoBound"] && settings["workbench.queueOrigin"] === origin) {
+        await saveWorkbenchAccountReport(origin, result.profile, result).catch(() => {});
+      }
+      return result;
     }
     case "WORKBENCH_SYNC":
       if (message.protocol !== WORKBENCH_PROTOCOL) {
@@ -266,11 +280,16 @@ async function processSinglePlatform(task, platformId, {
     });
 
     const tab = reuseExistingTab && !config.uploadEntry ? await findExistingPlatformTab(config) : null;
-    const activeTab = tab || await withTabEditRetry(() => chrome.tabs.create({ url: config.uploadEntry || config.url, active: true }));
+    const backgroundWechat = task.workbenchAttempt && platformId === "wechatChannels";
+    const address = config.uploadEntry || config.url;
+    const activeTab = tab || (backgroundWechat ? await openWechatPublisherTab(address) :
+      await withTabEditRetry(() => chrome.tabs.create({ url: address, active: true })));
     if (tab?.id) {
       await withTabEditRetry(() => chrome.tabs.update(tab.id, { active: true }));
     }
-    if (task.workbenchAttempt && !task.nativeScheduleAt && Number.isInteger(activeTab.windowId)) {
+    // Don't steal focus from another platform's uploader or canvas editor.
+    if (task.workbenchAttempt && !automaticPublishPlatforms.includes(task.publishPlatform) &&
+        !task.nativeScheduleAt && Number.isInteger(activeTab.windowId)) {
       await chrome.windows.update(activeTab.windowId, { focused: true }).catch(() => {});
     }
     await onStatus({
@@ -280,9 +299,11 @@ async function processSinglePlatform(task, platformId, {
     });
 
     const run = async () => {
-      if (task.publishAccountId &&
-          !await verifyPublisherAccount(activeTab.id, task.publishPlatform, task.publishAccountId)) {
-        throw new Error("无法核对当前登录账号，请登录任务绑定的账号后重试。");
+      const expectedAccountId = task.boundAccountId || task.publishAccountId;
+      if (expectedAccountId &&
+          !await verifyPublisherAccount(activeTab.id, task.publishPlatform, expectedAccountId)) {
+        throw Object.assign(new Error("上传前无法核对当前账号。请打开此任务的账号窗口，登录绑定的账号后重试。"),
+          { beforeUpload: true });
       }
       return runPlatformAdapter(activeTab.id, config, task, setTarget);
     };

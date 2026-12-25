@@ -4,8 +4,6 @@
   window.ShortVideoPublisherAdapters.xiaohongshu = async function publishToXiaohongshu(task, bridge, utils) {
     const warnings = [];
     const coverModalSelector = ".cover-modal";
-    const coverEditorInputSelector = ["image", ".jpg", ".jpeg", ".png"]
-      .map(type => `${coverModalSelector} input[type='file'][accept*='${type}' i]`).join(", ");
     const coverCardSelector = ".cover-plugin-preview .cover > .default";
     const videoInputSelector = ".upload-input[type='file']:not([accept*='image' i])";
     const videoTitleLabels = ["填写标题", "标题会有更多赞", "请输入标题"];
@@ -18,7 +16,29 @@
       if (!element) return false;
       const style = getComputedStyle(element);
       const rect = element.getBoundingClientRect();
-      return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+      return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0 &&
+        !element.closest?.('[hidden], [inert], [aria-hidden="true"]');
+    };
+    const currentCoverModal = () => [...document.querySelectorAll(coverModalSelector)].find(isVisible);
+    const localCoverLabels = new Set(["上传图片", "上传封面", "重新上传", "本地上传", "选择图片", "本地图片", "自定义封面"]);
+    const localCoverControl = node => localCoverLabels.has(utils.normalizeText(node.innerText));
+    const findCoverInput = root => {
+      if (!root || root !== currentCoverModal()) return null;
+      const inputs = [...root.querySelectorAll("input[type='file']:not(:disabled)")];
+      const imageInputs = inputs.filter(input => /(?:image\/|\.(?:jpe?g|png|webp|gif)\b)/i.test(input.accept));
+      if (imageInputs.length === 1) return imageInputs[0];
+      if (inputs.length !== 1 || inputs[0].accept.trim()) return null;
+      const input = inputs[0];
+      const controls = [...(input.labels ?? []), ...root.querySelectorAll("button, [role='button'], [role='tab'], label, .item")];
+      return controls.some(control => isVisible(control) && localCoverControl(control)) ? input : null;
+    };
+    const revealLocalCoverInput = () => {
+      const modal = currentCoverModal();
+      if (findCoverInput(modal) || !modal) return;
+      const controls = [...modal.querySelectorAll(".item, [role='tab'], label, button, [role='button']")]
+        .filter(node => isVisible(node) && localCoverControl(node));
+      const control = controls.find(node => node.matches(".item, [role='tab']")) || controls[0];
+      control?.click();
     };
     const clickElement = (element) => {
       const rect = element.getBoundingClientRect();
@@ -37,7 +57,7 @@
       element.click();
     };
     const openCoverEditor = async () => {
-      if (isVisible(document.querySelector(coverModalSelector))) {
+      if (currentCoverModal()) {
         return;
       }
 
@@ -53,37 +73,67 @@
         const current = findCard();
         return findEntry(current) || findEntry(current?.parentElement);
       };
-      const editorOpen = () => isVisible(document.querySelector(coverModalSelector));
-      const entry = currentEntry();
-      (entry || card).click();
-      if (!entry) {
-        // Some layouts put the click handler on the thumbnail itself. Others
-        // render the edit control when the thumbnail is hovered.
+      const editorOpen = () => Boolean(currentCoverModal());
+      const revealEntry = async current => {
+        current.scrollIntoView({ block: "center" });
+        for (const type of ["mouseover", "mouseenter"]) {
+          current.dispatchEvent(new MouseEvent(type, { bubbles: type === "mouseover", view: window }));
+        }
         await utils.sleep(300);
-        if (!editorOpen()) {
-          for (const type of ["mouseover", "mouseenter"]) {
-            card.dispatchEvent(new MouseEvent(type, { bubbles: type === "mouseover", view: window }));
-          }
-          const revealed = await utils.waitFor(() => editorOpen() || currentEntry(),
-            { timeout: 4000, interval: 200, message: "未找到小红书封面修改入口，点击封面卡片也未打开编辑器" });
-          if (revealed !== true) revealed.click();
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (editorOpen()) return;
+        if (attempt) {
+          await bridge.updateStatus({ status: "filling", active: true, enterEditor: true,
+            message: "小红书：正在重新定位封面编辑入口" });
+          const current = await utils.waitFor(findCard, { timeout: 5000, message: "小红书封面卡片已变化" });
+          await revealEntry(current);
+        }
+        if (editorOpen()) return;
+        const entry = currentEntry();
+        const target = entry || findCard();
+        if (target && !target.disabled && target.getAttribute?.("aria-disabled") !== "true") target.click();
+        if (!entry && !attempt) {
+          await utils.sleep(300);
+          if (!editorOpen() && findCard()) await revealEntry(findCard());
+          if (!editorOpen()) currentEntry()?.click();
+        }
+        try {
+          await utils.waitFor(editorOpen, { timeout: attempt ? 15000 : 6000, interval: 350,
+            message: "小红书封面编辑器未打开" });
+          return;
+        } catch (error) {
+          if (attempt || !task.workbenchAttempt) throw error;
         }
       }
-      await utils.waitFor(
-        editorOpen,
-        { timeout: 15000, interval: 500, message: "小红书封面编辑器未打开" },
-      );
     };
     const waitForCoverModalPreview = async (previousPreviewSrc) => {
       await utils.waitFor(
         () => {
-          const modal = document.querySelector(coverModalSelector);
+          const modal = currentCoverModal();
           const preview = modal?.querySelector(".preview img.cover");
           const src = preview?.currentSrc || preview?.src || "";
           return isVisible(preview) && preview.complete && preview.naturalWidth > 0 && src !== previousPreviewSrc;
         },
         { timeout: 60000, interval: 500, message: "小红书封面上传后未出现预览" },
       );
+    };
+    const uploadedCoverThumbnail = () => currentCoverModal()?.querySelector(".upload-slot button.uploaded-thumbnail");
+    const usesUploadSlot = () => Boolean(currentCoverModal()?.querySelector(".upload-slot"));
+    const selectUploadedCover = async (cover) => {
+      const thumbnail = uploadedCoverThumbnail();
+      const image = thumbnail?.querySelector("img.uploaded-thumbnail-img");
+      const url = image?.currentSrc || image?.src;
+      if (!isVisible(thumbnail) || !url) return false;
+      if (!await utils.verifyCoverImage(cover, url, bridge.getCoverPreview, image).catch(() => false)) return false;
+      if (thumbnail.querySelector(".uploaded-thumbnail-inactive-mask")) {
+        thumbnail.click();
+      }
+      await utils.waitFor(() => {
+        const current = uploadedCoverThumbnail();
+        return isVisible(current) && !current.querySelector(".uploaded-thumbnail-inactive-mask");
+      }, { timeout: 5000, message: "小红书未选中已上传的封面" });
+      return true;
     };
     const coverSignature = () => {
       const card = document.querySelector(coverCardSelector);
@@ -104,12 +154,12 @@
       await waitForCoverCardReady(previousCover);
       if (!task.workbenchAttempt) return;
       let readError;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 8; attempt += 1) {
         const signature = coverSignature();
         const url = signature.match(/^url\(["']?(.*?)["']?\)$/)?.[1];
         try {
           if (!url) throw new Error("官网封面图片地址不可读取");
-          if (await utils.verifyCoverImage(cover, url, bridge.getCoverPreview)) {
+          if (await utils.verifyCoverImage(cover, url, bridge.getCoverPreview, document.querySelector(coverCardSelector))) {
             await utils.sleep(800);
             if (signature === coverSignature()) {
               window.__zolytechXhsCoverProof = { attempt: task.workbenchAttempt, id: task.cover.id, signature };
@@ -120,9 +170,9 @@
         } catch (error) {
           readError = error;
         }
-        if (attempt < 2) await utils.sleep(1000);
+        if (attempt < 7) await utils.sleep(1000);
       }
-      throw readError ?? new Error("官网显示的封面与任务选中的图片不一致");
+      throw Object.assign(readError ?? new Error("官网显示的封面与任务选中的图片不一致"), { coverRetry: true });
     };
     const enableOriginalStatement = async () => {
       const row = await utils.waitFor(
@@ -393,69 +443,118 @@
               !/上传中|取消上传|正在上传/.test(document.body?.innerText || "");
           }, { timeout: 300000, interval: 500, message: "视频尚未确认上传完成" });
         }
-        await bridge.updateStatus({ status: "filling", message: "小红书：正在尝试设置封面", active: true });
+        await bridge.updateStatus({ status: "filling", message: "小红书：正在尝试设置封面", active: true, enterEditor: true });
         const cover = await bridge.getFile("cover");
-        const previousCover = coverSignature();
-        document.activeElement?.blur?.();
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
-        await utils.sleep(500);
-        await openCoverEditor();
-        const previousPreview = document.querySelector(`${coverModalSelector} .preview img.cover`);
-        const previousPreviewSrc = previousPreview?.currentSrc || previousPreview?.src || "";
-        await bridge.updateStatus({ status: "filling", message: "小红书：正在上传自定义封面", active: true });
-        await utils.uploadFile(cover, {
-          kind: "image",
-          inputSelector: coverEditorInputSelector,
-          rootSelector: coverModalSelector,
-          clickTexts: ["上传图片", "上传封面", "重新上传", "本地上传", "选择图片"],
-          timeout: 30000,
-          dialogOnly: true,
-        });
-        await waitForCoverModalPreview(previousPreviewSrc);
-        const ratio = { landscape: "4:3", portrait: "3:4" }[task.coverOrientation];
-        if (ratio) {
-          await bridge.updateStatus({ status: "filling", message: `小红书：正在设置 ${ratio} 封面`, active: true });
-          const crop = await utils.waitFor(() => [...document.querySelectorAll(`${coverModalSelector} .item`)]
-            .find(item => isVisible(item) && item.innerText.trim() === "裁剪"),
-          { timeout: 5000, message: "小红书封面编辑器未显示裁剪选项" });
-          if (!crop.classList.contains("active")) crop.click();
-          const ratioText = node => node.innerText?.normalize("NFKC").replace(/\s+/g, "") === ratio;
-          const choices = ".ratio-option, [role='radio'], button";
-          const findRatioButton = () => {
-            const modal = document.querySelector(coverModalSelector);
-            const options = [...(modal?.querySelectorAll(choices) ?? [])];
-            const choice = options.find(button => isVisible(button) && ratioText(button));
-            if (choice) return choice;
-            const labels = [...(modal?.querySelectorAll("span, label, div") ?? [])]
-              .filter(node => !node.childElementCount && isVisible(node) && ratioText(node));
-            if (labels.length === 1) return labels[0].closest(choices) || labels[0].parentElement;
-          };
-          const selected = button => button?.classList.contains("active") ||
-            button?.getAttribute("aria-checked") === "true" || button?.getAttribute("aria-pressed") === "true";
-          const ratioButton = await utils.waitFor(findRatioButton,
-            { timeout: 5000, message: `小红书未提供 ${ratio} 封面选项` }).catch(error => {
-            if (!task.workbenchAttempt) throw error;
-            return null;
-          });
-          if (ratioButton && !selected(ratioButton)) ratioButton.click();
-          // The uploaded source is pre-cropped. The saved image comparison
-          // below still rejects a different aspect ratio or a different crop.
-          if (!task.workbenchAttempt) {
-            await utils.waitFor(() => selected(findRatioButton()),
-              { timeout: 5000, message: `小红书未保留 ${ratio} 封面设置` });
+        const applyCover = async () => {
+          const previousCover = coverSignature();
+          document.activeElement?.blur?.();
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+          await utils.sleep(500);
+          await openCoverEditor();
+          const previousPreview = currentCoverModal()?.querySelector(".preview img.cover");
+          const previousPreviewSrc = previousPreview?.currentSrc || previousPreview?.src || "";
+          if (!await selectUploadedCover(cover)) {
+            await bridge.updateStatus({ status: "filling", message: "小红书：正在上传自定义封面", active: true });
+            revealLocalCoverInput();
+            await utils.uploadFile(cover, {
+              kind: "image",
+              findInput: findCoverInput,
+              rootSelector: coverModalSelector,
+              timeout: 30000,
+              dialogOnly: true,
+            });
+            if (usesUploadSlot()) {
+              await utils.waitFor(async () => {
+                const image = uploadedCoverThumbnail()?.querySelector("img.uploaded-thumbnail-img");
+                return image?.complete && image.naturalWidth > 0 && await selectUploadedCover(cover);
+              }, { timeout: 60000, interval: 900, message: "小红书未显示与工作台所选图片一致的封面" });
+            } else {
+              await waitForCoverModalPreview(previousPreviewSrc);
+            }
           }
+          const ratio = { landscape: "4:3", portrait: "3:4" }[task.coverOrientation];
+          if (ratio) {
+            await bridge.updateStatus({ status: "filling", message: `小红书：正在设置 ${ratio} 封面`, active: true });
+            const crop = await utils.waitFor(() => [...(currentCoverModal()?.querySelectorAll(".item") ?? [])]
+              .find(item => isVisible(item) && item.innerText.trim() === "裁剪"),
+            { timeout: 5000, message: "小红书封面编辑器未显示裁剪选项" });
+            if (!crop.classList.contains("active")) crop.click();
+            const ratioText = node => node.innerText?.normalize("NFKC").replace(/\s+/g, "") === ratio;
+            const choices = ".ratio-option, [role='radio'], button";
+            const findRatioButton = () => {
+              const modal = currentCoverModal();
+              const options = [...(modal?.querySelectorAll(choices) ?? [])];
+              const choice = options.find(button => isVisible(button) &&
+                ratioText(button.querySelector?.(".ratio-label") || button));
+              if (choice) return choice;
+              const labels = [...(modal?.querySelectorAll("span, label, div") ?? [])]
+                .filter(node => !node.childElementCount && isVisible(node) && ratioText(node));
+              if (labels.length === 1) return labels[0].closest(choices) || labels[0].parentElement;
+            };
+            const selected = button => button?.classList.contains("active") ||
+              button?.getAttribute("aria-checked") === "true" || button?.getAttribute("aria-pressed") === "true";
+            const ratioButton = await utils.waitFor(findRatioButton,
+              { timeout: 5000, message: `小红书未提供 ${ratio} 封面选项` }).catch(error => {
+              if (!task.workbenchAttempt || usesUploadSlot()) throw error;
+              return null;
+            });
+            if (ratioButton && !selected(ratioButton)) ratioButton.click();
+            // The uploaded source is pre-cropped. The saved image comparison
+            // below still rejects a different aspect ratio or a different crop.
+            if (ratioButton) {
+              await utils.waitFor(() => selected(findRatioButton()),
+                { timeout: 5000, message: `小红书未保留 ${ratio} 封面设置` });
+              // In the AI cover editor the selected tab updates before the
+              // canvas has exported the crop. Give the editor time to render.
+              if (usesUploadSlot()) {
+                await utils.sleep(1500);
+                if (!selected(findRatioButton())) throw new Error(`小红书未保留 ${ratio} 封面设置`);
+              }
+            }
+          }
+          await bridge.updateStatus({ status: "filling", message: "小红书：正在核对封面是否已保存", active: true, enterEditor: true });
+          const savingModal = currentCoverModal();
+          const findConfirm = () => {
+            if (!savingModal || currentCoverModal() !== savingModal ||
+                savingModal.querySelector?.('[aria-busy="true"], [role="progressbar"]')?.getClientRects?.().length) return;
+            const buttons = [...savingModal.querySelectorAll("button")].filter(button => isVisible(button) &&
+              /^(确定|完成)$/.test(button.innerText.trim()) && !button.disabled &&
+              button.getAttribute("aria-disabled") !== "true" && button.getAttribute("aria-busy") !== "true" &&
+              !/loading|disabled/i.test(button.className));
+            if (buttons.length === 1) return buttons[0];
+          };
+          const waitForClose = timeout => utils.waitFor(() => !currentCoverModal(),
+            { timeout, message: "小红书封面弹窗未关闭" });
+          const confirm = await utils.waitFor(findConfirm,
+            { timeout: 25000, message: "小红书封面确认按钮未就绪" });
+          confirm.click();
+          try {
+            await waitForClose(12000);
+          } catch (error) {
+            const openModal = currentCoverModal();
+            if (openModal) {
+              if (openModal !== savingModal) throw error;
+              if (task.workbenchAttempt) {
+                await bridge.updateStatus({ enterEditor: true });
+                const retry = findConfirm();
+                if (retry) {
+                  retry.scrollIntoView?.({ block: "nearest" });
+                  retry.click();
+                }
+              }
+              await waitForClose(30000);
+            }
+          }
+          await bridge.updateStatus({ status: "filling", message: "小红书：正在比对官网封面与选中图片", active: true });
+          await verifySavedCover(cover, previousCover);
+        };
+        try {
+          await applyCover();
+        } catch (error) {
+          if (!task.workbenchAttempt || !error.coverRetry || currentCoverModal()) throw error;
+          await bridge.updateStatus({ status: "filling", message: "小红书：正在重新保存并核对封面", active: true });
+          await applyCover();
         }
-        const confirm = await utils.waitFor(() =>
-          [...document.querySelectorAll(`${coverModalSelector} button`)].filter(isVisible)
-            .find(button => /^(确定|完成)$/.test(button.innerText.trim()) && !button.disabled &&
-              button.getAttribute("aria-disabled") !== "true"),
-        { timeout: 25000, message: "小红书封面确认按钮未就绪" });
-        await bridge.updateStatus({ status: "filling", message: "小红书：正在核对封面是否已保存", active: true });
-        confirm.click();
-        await utils.waitFor(() => !isVisible(document.querySelector(coverModalSelector)),
-          { timeout: 25000, message: "小红书封面弹窗未关闭" });
-        await bridge.updateStatus({ status: "filling", message: "小红书：正在比对官网封面与选中图片", active: true });
-        await verifySavedCover(cover, previousCover);
         coverVerified = true;
       } catch (error) {
         warnings.push(`封面需手动设置：${error.message}`);

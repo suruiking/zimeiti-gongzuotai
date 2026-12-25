@@ -37,14 +37,17 @@ async function installAssistant(manager) {
 }
 
 const name = config.key ? "Workbench account " + config.key : "Inquiry Workbench";
-const matches = await profiles();
-if (!matches.some(profile => profile.id === config.profile)) {
+const availableProfiles = await profiles();
+if (!availableProfiles.some(profile => profile.id === config.profile)) {
   console.log("WORKBENCH_EGO_MISSING_PROFILE");
   throw new Error("Ego account profile unavailable");
 }
 const entry = (await listTaskSpaces()).find(space => space.name === name);
 if (entry && entry.profileId !== config.profile) throw new Error("Wrong account profile");
-if (entry?.ownership === "agentDelegatedToUser") throw new Error("Account space is in use");
+if (entry?.ownership === "agentDelegatedToUser") {
+  console.error("WORKBENCH_EGO_ACCOUNT_IN_USE");
+  throw new Error("Account space is in use");
+}
 let task = !entry ? await createTaskSpace(name, { profileId: config.profile })
   : entry.ownership === "user" ? await claimTaskSpace(entry.id) : await useTaskSpace(entry.id);
 const pages = await task.pages();
@@ -75,7 +78,10 @@ if (!capabilities?.egoBound) {
   await workbench.reload();
   capabilities = await ping();
 }
-if (!capabilities?.egoBound || capabilities.extensionVersion !== config.version || capabilities.profile !== config.key) {
+const matches = assistant => assistant?.egoBound && assistant.extensionVersion === config.version &&
+  assistant.profile === config.key && assistant.queueOrigin === config.origin &&
+  assistant.publishRevision === config.publishRevision;
+if (!matches(capabilities)) {
   const extensionTab = (await task.tabs()).find(tab => tab.url === "chrome://extensions/" || tab.url === "ego://extensions/");
   const manager = extensionTab?.page ?? await task.newPage();
   if (!extensionTab) await manager.goto("chrome://extensions/");
@@ -84,65 +90,92 @@ if (!capabilities?.egoBound || capabilities.extensionVersion !== config.version 
       ?.querySelector("extensions-item-list")?.shadowRoot;
     return [...(root?.querySelectorAll("extensions-item") ?? [])]
       .filter(item => item.data?.name === "卓力格工作台同步助手")
-      .map(item => ({ id: item.id, version: item.data.version }));
+      .map(item => ({ id: item.id, version: item.data.version, enabled: item.shadowRoot?.querySelector("#enableToggle")?.checked }));
   });
-  let installed = await read();
-  if (!installed.length) {
-    try {
-      await manager.evaluate(() => {
-        const toolbar = document.querySelector("extensions-manager").shadowRoot.querySelector("extensions-toolbar").shadowRoot;
-        const mode = toolbar.querySelector("#devMode");
-        if (!mode.checked) mode.click();
-      });
-      await manager.waitForFunction(() => {
-        const toolbar = document.querySelector("extensions-manager")?.shadowRoot?.querySelector("extensions-toolbar")?.shadowRoot;
-        return Boolean(toolbar?.querySelector("#loadUnpacked")?.getBoundingClientRect().width);
-      });
-      await installAssistant(manager);
-      for (let i = 0; i < 20 && !installed.length; i++) {
-        await new Promise(resolve => setTimeout(resolve, 250));
-        installed = await read();
+  const press = (id, selector) => manager.evaluate(({ id, selector }) => {
+    const items = document.querySelector("extensions-manager").shadowRoot
+      .querySelector("extensions-item-list").shadowRoot.querySelectorAll("extensions-item");
+    const control = [...items].find(item => item.id === id)?.shadowRoot?.querySelector(selector);
+    if (!control) throw new Error("Workbench extension control unavailable: " + selector);
+    control.click();
+  }, { id, selector });
+  const initial = await read();
+  let selected = initial.find(item => item.version === config.version);
+  const enabled = initial.filter(item => item.enabled);
+  const previous = enabled[0];
+  const ensureDeveloperMode = async () => {
+    await manager.evaluate(() => {
+      const toolbar = document.querySelector("extensions-manager").shadowRoot.querySelector("extensions-toolbar").shadowRoot;
+      const mode = toolbar.querySelector("#devMode");
+      if (!mode.checked) mode.click();
+    });
+    await manager.waitForFunction(() => {
+      const toolbar = document.querySelector("extensions-manager")?.shadowRoot?.querySelector("extensions-toolbar")?.shadowRoot;
+      return Boolean(toolbar?.querySelector("#loadUnpacked")?.getBoundingClientRect().width);
+    });
+  };
+  let previousDisabled = false;
+  let replacementEnabled = false;
+  try {
+    if (enabled.length > 1) throw new Error("Multiple active copies of workbench extension");
+    await ensureDeveloperMode();
+    const reload = selected?.enabled ? selected : !selected ? previous : null;
+    if (reload) {
+      // Reload an unpacked extension in place when the same folder was updated.
+      await press(reload.id, "#dev-reload-button");
+      for (let i = 0; i < 8; i++) {
+        selected = (await read()).find(item => item.id === reload.id && item.version === config.version);
+        if (selected) break;
+        await new Promise(resolve => setTimeout(resolve, 300));
       }
-      if (!installed.length) throw new Error("Installed extension was not listed");
-    } catch (error) {
-      console.error("WORKBENCH_EGO_INSTALL_FAILED", error.message);
-      await task.finish({ keep: (await task.pages()).map(page => page.label) });
-      throw error;
     }
-  }
-  if (installed.length !== 1) throw new Error("Multiple copies of workbench extension");
-  if (installed[0].version !== config.version) {
-    await manager.evaluate(id => {
-      const items = document.querySelector("extensions-manager").shadowRoot
-        .querySelector("extensions-item-list").shadowRoot.querySelectorAll("extensions-item");
-      const item = [...items].find(entry => entry.id === id);
-      const reload = item?.shadowRoot?.querySelector("#dev-reload-button");
-      if (!reload) throw new Error("Reload button unavailable");
-      reload.click();
-    }, installed[0].id);
-    for (let i = 0; i < 15; i++) {
-      installed = await read();
-      if (installed[0]?.version === config.version) break;
-      await new Promise(resolve => setTimeout(resolve, 300));
+    if (!selected) {
+      // A new portable folder has a different unpacked extension ID.
+      await installAssistant(manager);
+      for (let i = 0; i < 16 && !selected; i++) {
+        selected = (await read()).find(item => item.version === config.version);
+        if (!selected) await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      if (!selected) throw new Error("Required extension version was not listed");
+      replacementEnabled = Boolean(selected.enabled);
     }
-    if (installed[0]?.version !== config.version) throw new Error("Extension did not update");
-  }
-  await manager.goto("chrome-extension://" + installed[0].id + "/bind-ego.html?" +
-    new URLSearchParams({ profile: config.key, origin: config.origin })).catch(error => {
-      // Navigation detaches the original CDP session when the extension target
-      // becomes restricted. The workbench bridge below verifies the outcome.
+    if (previous && previous.id !== selected.id) {
+      await press(previous.id, "#enableToggle");
+      previousDisabled = true;
+    }
+    if (!selected.enabled) {
+      await press(selected.id, "#enableToggle");
+      replacementEnabled = previous?.id !== selected.id;
+    }
+    if (previous && previous.id !== selected.id) {
+      await manager.waitForFunction((id) => {
+        const list = document.querySelector("extensions-manager").shadowRoot
+          .querySelector("extensions-item-list").shadowRoot;
+        const old = [...list.querySelectorAll("extensions-item")].find(item => item.id === id);
+        return old?.shadowRoot?.querySelector("#enableToggle")?.checked === false;
+      }, previous.id, { timeout: 3000 });
+    }
+    await manager.goto("chrome-extension://" + selected.id + "/bind-ego.html?" +
+      new URLSearchParams({ profile: config.key, origin: config.origin })).catch(error => {
+      // Ego does not expose this extension page to CDP.
       if (!/Session with given id not found|blocks CDP access/.test(error.message)) throw error;
     });
-  // Ego isolates extension pages from its automation API. Verify binding through
-  // the ordinary workbench bridge after the extension page has run its script.
-  await workbench.reload();
-  for (let attempt = 0; attempt < 6; attempt++) {
-    capabilities = await ping();
-    if (capabilities?.egoBound && capabilities.profile === config.key && capabilities.extensionVersion === config.version) break;
-    await new Promise(resolve => setTimeout(resolve, 300));
-  }
-  if (!capabilities?.egoBound || capabilities.profile !== config.key || capabilities.extensionVersion !== config.version) {
-    throw new Error("Extension connection could not be verified");
+    await workbench.reload();
+    for (let attempt = 0; attempt < 6; attempt++) {
+      capabilities = await ping();
+      if (matches(capabilities)) break;
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    if (!matches(capabilities)) throw new Error("Extension connection and publish revision could not be verified");
+  } catch (error) {
+    if (previousDisabled || replacementEnabled && previous) {
+      await manager.goto("chrome://extensions/").catch(() => {});
+      if (replacementEnabled) await press(selected.id, "#enableToggle").catch(() => {});
+      if (previousDisabled) await press(previous.id, "#enableToggle").catch(() => {});
+    }
+    console.error(initial.length ? "WORKBENCH_EGO_UPGRADE_FAILED" : "WORKBENCH_EGO_INSTALL_FAILED", error.message);
+    await task.finish({ keep: (await task.pages()).map(page => page.label) }).catch(() => {});
+    throw error;
   }
 }
 const official = config.contact || config.studio;

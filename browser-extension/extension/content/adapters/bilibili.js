@@ -36,7 +36,15 @@
       message: "等待B站编辑表单超时",
     });
 
-    await bridge.updateStatus({ status: "filling", message: "B站：正在填充稿件文案", active: true });
+    if (task.workbenchAttempt) {
+      await bridge.updateStatus({ status: "uploading", message: "B站：等待视频上传完成", active: true });
+      await utils.waitFor(() => {
+        const rows = [...document.querySelectorAll(".file-item-content-text")].filter(isVisible);
+        return rows.length === 1 &&
+          rows[0].querySelector(".file-item-content-status-text")?.innerText.trim() === "上传完成";
+      }, { timeout: 240000, interval: 750, message: "B站未确认视频上传完成，请检查原投稿页的上传状态。" });
+    }
+    await bridge.updateStatus({ status: "filling", message: "B站：正在填充稿件文案", active: true, enterEditor: true });
     if (task.title) {
       await setTitle(task.title, utils);
     }
@@ -51,23 +59,38 @@
       }
     }
 
-    if (task.tags?.length) {
-      await setTags(task.tags, utils);
-    }
-
     let coverProof;
     if (task.cover) {
       try {
         await bridge.updateStatus({ status: "filling", message: "B站：正在尝试设置封面", active: true });
         const cover = await bridge.getFile("cover");
-        await setCover(cover, utils, task.coverOrientation);
-        if (task.workbenchAttempt) coverProof = await utils.proveSavedCover(cover, () => document.querySelector(".cover .cover-img"), task, bridge);
+        if (task.coverOrientation === "widescreen") {
+          coverProof = await setWidescreenCover(cover, task, bridge, utils);
+        } else {
+          await setCover(cover, utils, task.coverOrientation);
+          if (task.workbenchAttempt) coverProof = await utils.proveSavedCover(cover, () => document.querySelector(".cover .cover-img"), task, bridge);
+        }
       } catch (error) {
         warnings.push(`B站封面需手动设置：${error.message || String(error)}`);
       }
     }
 
+    if (task.tags?.length) {
+      await bridge.updateStatus({ status: "filling", message: "B站：正在核对投稿标签", active: true });
+      await setTags(task.tags, utils);
+    }
+
+    let formIssue = "";
+    if (task.workbenchAttempt && !task.publishAccountId) {
+      const categories = [...document.querySelectorAll(".video-human-type")].filter(isVisible);
+      const category = categories.length === 1 && categories[0].innerText.replace(/\s/g, "").replace(/^\*?分区/, "");
+      const missing = [];
+      if (!category || /请选择|选择分区/.test(category)) missing.push("分区");
+      if (![...document.querySelectorAll(".tag-pre-wrp .label-item-v2-container")].some(isVisible)) missing.push("标签");
+      if (missing.length) formIssue = "B 站投稿待确认：" + missing.join("、") + "未就绪。";
+    }
     return {
+      formIssue,
       message: warnings.length ? "稿件文案已填充，封面可能需要手动确认" : "视频和文案已同步，请在B站核对分区、稿件类型等信息后提交稿件。",
       warnings,
       coverProof,
@@ -103,27 +126,35 @@
       interval: 500,
       message: "未找到B站标签输入框",
     });
-    const root = findFormRowByLabel(["标签"]) || initialInput.parentElement || document;
+    const root = initialInput.closest("#tag-container") || findFormRowByLabel(["标签"]) || initialInput.parentElement;
 
     await clearExistingTags(root, utils);
 
     for (const tag of tags) {
-      const input = await utils.waitFor(() => findTagInput(utils), {
-        timeout: 5000,
-        interval: 300,
-        message: "B站标签输入框已失效",
-      });
-      input.scrollIntoView({ block: "center", behavior: "smooth" });
-      input.focus();
-      utils.setTextField(input, tag);
-      input.focus();
-      pressEnter(input);
-
-      await utils.waitFor(() => hasTag(root, tag), {
-        timeout: 5000,
-        interval: 300,
-        message: `B站标签未创建：${tag}`,
-      });
+      for (let attempt = 0; attempt < 2 && !hasTag(tag); attempt++) {
+        const input = await utils.waitFor(() => findTagInput(utils), {
+          timeout: 5000, interval: 300, message: "B站标签输入框已失效",
+        });
+        input.scrollIntoView({ block: "center" });
+        input.focus();
+        if (input instanceof HTMLInputElement) {
+          // The generic field setter fires blur, which can discard the tag before Enter.
+          if (input.value && input.value !== tag) throw new Error("B站标签输入框有未确认的内容，请核对。");
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, tag);
+          input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: tag }));
+        } else {
+          utils.setTextField(input, tag);
+        }
+        await utils.sleep(400);
+        if (hasTag(tag)) break;
+        if (input.isConnected && (input.value ?? input.textContent).trim() === tag) {
+          input.focus();
+          pressEnter(input);
+        }
+        await utils.waitFor(() => hasTag(tag), {
+          timeout: 5000, interval: 300, message: "B站标签未创建：" + tag,
+        }).catch(error => { if (attempt) throw error; });
+      }
     }
   }
 
@@ -166,6 +197,105 @@
       message: "B站封面上传后未检测到预览变化",
     });
 
+    await confirmCover(utils, beforeSaved, orientation);
+  }
+
+  function ratioPreview(orientation) {
+    const selector = orientation === "landscape" ? ".cover-phone-view-home-video-img img" : ".cover-phone-view-space-video-img img";
+    return document.querySelector(`.cover-editor ${selector}`);
+  }
+
+  async function selectSpacePreview(utils) {
+    const space = await utils.waitFor(() => [...document.querySelectorAll(".cover-app-preview-buttons .button")]
+      .find(button => isVisible(button) && button.innerText.trim() === "个人空间"),
+      { timeout: 10000, interval: 300, message: "B站未找到个人空间封面预览" });
+    space.click();
+  }
+
+  async function enableSynchronizedCovers(utils, requireWidescreen = false) {
+    const selector = requireWidescreen ? ".cover-editor .ratio_16_9 .sync-checkbox" : ".cover-editor .sync-checkbox";
+    const sync = await utils.waitFor(() => [...document.querySelectorAll(selector)].find(isVisible),
+      { timeout: 5000, message: "B站未找到双比例同步改动选项" });
+    if (!sync.classList.contains("bcc-checkbox-checked")) sync.click();
+    await utils.waitFor(() => sync.classList.contains("bcc-checkbox-checked"),
+      { timeout: 5000, message: "B站未开启双比例同步改动" });
+  }
+
+  async function setWidescreenCover(file, task, bridge, utils) {
+    await openCoverEditor(utils);
+    const beforeSaved = document.querySelector(".cover .cover-img")?.style.backgroundImage || "";
+    const input = ".cover-editor .ratio_16_9 input[type='file']";
+    let inputSelector = input;
+    if (!document.querySelector(input)) {
+      const canvas = await utils.waitFor(() => document.querySelector(".cover-editor .editor_16_9 .upper-canvas"),
+        { timeout: 10000, message: "未找到B站对应比例的封面编辑区" });
+      clickElement(canvas);
+      await enableSynchronizedCovers(utils, true);
+      inputSelector = ".cover-editor .cover-upload input[type='file']";
+    }
+    await selectSpacePreview(utils);
+    const previous = ratioPreview("widescreen")?.currentSrc || ratioPreview("widescreen")?.src;
+    await utils.uploadFile(file, { kind: "image", inputSelector, rootSelector: ".cover-editor", timeout: 30000 });
+    await selectSpacePreview(utils);
+    let checkedPrevious = false;
+    await utils.waitFor(async () => {
+      const image = ratioPreview("widescreen");
+      const source = image?.currentSrc || image?.src;
+      if (!source || !image.complete || !image.naturalWidth) return false;
+      if (source !== previous) return true;
+      if (checkedPrevious || !task.workbenchAttempt) return false;
+      checkedPrevious = true;
+      return utils.verifyCoverImage(file, source, bridge.getCoverPreview).catch(() => false);
+    }, { timeout: 60000, interval: 500, message: "B站16:9封面上传后未出现新预览" });
+    await enableSynchronizedCovers(utils);
+    await waitForBothRatios(utils);
+    await confirmCover(utils, beforeSaved, true, true);
+    if (!task.workbenchAttempt) return;
+
+    // The collapsed form displays only 4:3. Reopen the saved editor and
+    // verify the original 16:9 image plus the generated 4:3 preview.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await openCoverEditor(utils);
+      try {
+        await selectSpacePreview(utils);
+        await waitForBothRatios(utils);
+        await utils.proveSavedCover(file, () => ratioPreview("widescreen"), task, bridge);
+        break;
+      } catch (error) {
+        if (attempt === 1) throw error;
+      } finally {
+        const cancel = document.querySelector(".cover-editor-button > .button:not(.submit)");
+        if (cancel && isVisible(cancel)) cancel.click();
+        await utils.waitFor(() => ![...document.querySelectorAll(".cover-editor")].some(isVisible),
+          { timeout: 8000, message: "B站封面核对窗口未关闭" });
+      }
+    }
+    const node = document.querySelector(".cover .cover-img");
+    const signature = node && getComputedStyle(node).backgroundImage;
+    if (!signature || signature === "none") throw new Error("B站未保存封面");
+    node.setAttribute("data-zolytech-cover-attempt", task.workbenchAttempt);
+    // The main card may remain identical when only the space cover changes.
+    // Invalidate the two verified images if the cover editor is opened again.
+    const observer = new MutationObserver(() => {
+      if (!node.isConnected || node.getAttribute("data-zolytech-cover-attempt") !== task.workbenchAttempt ||
+          [...document.querySelectorAll(".cover-editor")].some(isVisible)) {
+        node.removeAttribute("data-zolytech-cover-attempt");
+        observer.disconnect();
+      }
+    });
+    observer.observe(node.closest(".cover"), { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style"] });
+    return { kind: "background", signature };
+  }
+
+  async function waitForBothRatios(utils) {
+    await utils.waitFor(() => [["landscape", 4 / 3], ["widescreen", 16 / 9]].every(([orientation, ratio]) => {
+      const image = ratioPreview(orientation);
+      return image?.complete && image.naturalHeight && Math.abs(image.naturalWidth / image.naturalHeight / ratio - 1) < 0.05;
+    }), { timeout: 15000, interval: 500, message: "B站未生成4:3和16:9两种封面" });
+  }
+
+  async function confirmCover(utils, beforeSaved, orientation, allowSame = false) {
+    const savedCover = () => document.querySelector(".cover .cover-img")?.style.backgroundImage || "";
     const confirmButton = () => [...document.querySelectorAll(".cover-editor-button .submit")]
       .find(button => isVisible(button) && button.innerText.trim() === "完成" &&
         button.getAttribute("aria-disabled") !== "true");
@@ -187,12 +317,20 @@
         nextConfirm.click();
       }
     }
-    await utils.waitFor(() => !editorOpen() && (!orientation || Boolean(savedCover() && savedCover() !== beforeSaved)),
+    await utils.waitFor(() => !editorOpen() && (!orientation || Boolean(savedCover() && (allowSame || savedCover() !== beforeSaved))),
       { timeout: 25000, message: "B站未确认封面已应用" });
   }
 
   async function openCoverEditor(utils) {
-    if (findVisibleImageFileInput()) {
+    if ([...document.querySelectorAll(".cover-editor")].some(isVisible)) {
+      return;
+    }
+
+    const coverTrigger = document.querySelector(".cover .cover-img, .cover .cover-empty");
+    if (coverTrigger && isVisible(coverTrigger)) {
+      coverTrigger.click();
+      await utils.waitFor(() => [...document.querySelectorAll(".cover-editor")].some(isVisible),
+        { timeout: 10000, message: "B站封面弹窗未打开" });
       return;
     }
 
@@ -344,21 +482,9 @@
     return chip?.lastElementChild || chip || null;
   }
 
-  function hasTag(root, tag) {
-    const normalizedTag = normalizeText(tag);
-    return [...root.querySelectorAll("span, div")]
-      .filter(isVisible)
-      .some((element) => {
-        const text = normalizeText(element.textContent).replace(/[×xX]$/u, "").trim();
-        return text === normalizedTag;
-      });
-  }
-
-  function findVisibleImageFileInput() {
-    return [...document.querySelectorAll("input[type='file']")].find((input) => {
-      const accept = String(input.accept || "").toLowerCase();
-      return (accept.includes("image") || /png|jpe?g|webp/u.test(accept)) && isVisibleEnoughForFileInput(input);
-    });
+  function hasTag(tag) {
+    return [...document.querySelectorAll(".tag-pre-wrp .label-item-v2-container")]
+      .some(chip => isVisible(chip) && normalizeText(chip.innerText).replace(/×$/u, "").trim() === tag);
   }
 
   function findCoverEditorImageInput() {
@@ -433,7 +559,6 @@
     element.dispatchEvent(new MouseEvent("mousedown", options));
     element.dispatchEvent(new PointerEvent("pointerup", options));
     element.dispatchEvent(new MouseEvent("mouseup", options));
-    element.dispatchEvent(new MouseEvent("click", options));
     element.click();
   }
 
@@ -472,12 +597,4 @@
     return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
   }
 
-  function isVisibleEnoughForFileInput(input) {
-    if (!input) {
-      return false;
-    }
-    const rect = input.getBoundingClientRect();
-    const style = getComputedStyle(input);
-    return style.display !== "none" && style.visibility !== "hidden" && rect.width >= 0 && rect.height >= 0;
-  }
 })();

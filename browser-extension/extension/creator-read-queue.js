@@ -2,44 +2,54 @@
 // capacity for two platforms while limiting tabs created by maintenance jobs.
 const limit = 2;
 let active = 0;
-let publishing = 0;
+const publishing = new Map();
 const waiting = [];
 const resumeWaiters = [];
 
+function isPaused(platform) {
+  return platform ? publishing.has("") || publishing.has(platform) : publishing.size > 0;
+}
+
 function drain() {
-  while (!publishing && active < limit && waiting.length) {
-    waiting.sort((a, b) => b.priority - a.priority);
+  waiting.sort((a, b) => b.priority - a.priority);
+  while (active < limit && waiting.length) {
+    const index = waiting.findIndex(item => !isPaused(item.platform));
+    if (index < 0) return;
     active += 1;
-    waiting.shift().resolve();
+    waiting.splice(index, 1)[0].resolve();
   }
 }
 
-// Uploads keep priority. Existing reads can finish their current page; no new
-// maintenance tab starts until the publication session releases its slot.
-export function pauseCreatorReads() {
-  publishing += 1;
+// During uploads, defer metrics and reads of the same platform. Read-only
+// results from other platforms can still be checked in background tabs.
+export function pauseCreatorReads(platform = "") {
+  publishing.set(platform, (publishing.get(platform) ?? 0) + 1);
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    publishing -= 1;
-    if (!publishing) while (resumeWaiters.length) resumeWaiters.shift()();
+    const left = publishing.get(platform) - 1;
+    if (left) publishing.set(platform, left);
+    else publishing.delete(platform);
+    for (let i = resumeWaiters.length - 1; i >= 0; i--) {
+      if (!isPaused(resumeWaiters[i].platform)) resumeWaiters.splice(i, 1)[0].resolve();
+    }
     drain();
   };
 }
 
-export async function waitForCreatorReadWindow() {
-  if (!publishing) return;
-  await new Promise(resolve => resumeWaiters.push(resolve));
+export async function waitForCreatorReadWindow(platform = "") {
+  if (!isPaused(platform)) return;
+  await new Promise(resolve => resumeWaiters.push({ resolve, platform }));
 }
 
-export async function runBackgroundCreatorRead(read, priority = 0) {
+export async function runBackgroundCreatorRead(read, priority = 0, platform = "") {
   await new Promise(resolve => {
-    waiting.push({ resolve, priority });
+    waiting.push({ resolve, priority, platform });
     drain();
   });
   try {
-    await waitForCreatorReadWindow();
+    await waitForCreatorReadWindow(platform);
     return await read();
   } finally {
     active -= 1;

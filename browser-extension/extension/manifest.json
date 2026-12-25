@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "卓力格工作台同步助手",
   "description": "同步工作台视频与文案。YouTube、X、Instagram 在官网确认发表。",
-  "version": "0.4.68",
-  "permissions": ["alarms", "storage", "tabs", "scripting", "activeTab", "unlimitedStorage"],
+  "version": "0.4.134",
+  "permissions": ["alarms", "storage", "tabs", "scripting", "activeTab", "unlimitedStorage", "contentSettings"],
   "host_permissions": [
     "http://127.0.0.1/*",
     "https://creator.douyin.com/*",
@@ -20,6 +20,7 @@
     "https://*.qpic.cn/*",
     "https://member.bilibili.com/*",
     "https://*.hdslb.com/*",
+    "https://archive.biliimg.com/*",
     "https://studio.youtube.com/*",
     "https://x.com/*",
     "https://www.instagram.com/*"

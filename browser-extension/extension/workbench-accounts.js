@@ -4,7 +4,7 @@ const ACCOUNT_PLATFORMS = {
   youtube: { home: "https://studio.youtube.com/", upload: PLATFORM_CONFIGS.youtube.url },
   x: { home: "https://x.com/home", upload: PLATFORM_CONFIGS.x.url },
   instagram: { home: "https://www.instagram.com/", upload: PLATFORM_CONFIGS.instagram.url },
-  douyin: { home: "https://creator.douyin.com/", upload: PLATFORM_CONFIGS.douyin.url },
+  douyin: { home: "https://creator.douyin.com/", identity: "https://creator.douyin.com/creator-micro/home", upload: PLATFORM_CONFIGS.douyin.url },
   wechat: { home: "https://channels.weixin.qq.com/", identity: "https://channels.weixin.qq.com/platform/post/list", upload: PLATFORM_CONFIGS.wechatChannels.url },
   xiaohongshu: { home: "https://creator.xiaohongshu.com/new/home", upload: PLATFORM_CONFIGS.xiaohongshu.url },
   bilibili: { home: "https://member.bilibili.com/", upload: PLATFORM_CONFIGS.bilibili.url },
@@ -32,9 +32,20 @@ function accountPageUrl(tab, target, uploadPath) {
   return page.pathname === uploadPath ? null : page;
 }
 
+export async function prepareBilibiliCreatorTab() {
+  const notifications = chrome.contentSettings?.notifications;
+  if (!notifications) return;
+  const primaryUrl = "https://member.bilibili.com/";
+  const { setting } = await notifications.get({ primaryUrl });
+  if (setting === "ask") {
+    await notifications.set({ primaryPattern: primaryUrl + "*", setting: "block" });
+  }
+}
+
 export async function openWorkbenchAccount(platform, sourceTab) {
   if (!Object.hasOwn(ACCOUNT_PLATFORMS, platform)) throw new Error("未找到这个平台的登录入口。");
   const { home: url, upload } = ACCOUNT_PLATFORMS[platform];
+  if (platform === "bilibili") await prepareBilibiliCreatorTab();
   const { [TABS_KEY]: tabs = {} } = await chrome.storage.session.get(TABS_KEY);
   const target = new URL(url);
   const uploadPath = new URL(upload).pathname;
@@ -71,7 +82,7 @@ export async function workbenchAccountStates() {
       .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
     const selected = matches.find(tab => tab.id === tracked[platform]) ?? matches[0];
     let result = selected ? await readTabAccount(selected, target, platform) : { status: "unknown" };
-    if (!result.id || !result.nickname || !result.avatar_url) {
+    if (result.status !== "needs_login" && (!result.id || !result.nickname || !result.avatar_url)) {
       const otherPages = matches.filter(tab => {
         const url = new URL(tab.url);
         return tab !== selected && url.origin === target.origin && !isLoginUrl(url) && url.pathname !== target.pathname;
@@ -111,14 +122,14 @@ async function readTabAccount(tab, target, platform) {
   const read = allFrames => chrome.scripting.executeScript({
     target: { tabId: tab.id, allFrames }, func: inspectCreatorPage, args: [target.origin, url.pathname === target.pathname, platform],
   });
-  const frames = await read(true).catch(() => read(false)).catch(() => []);
-  if (frames.find(item => item.frameId === 0)?.result?.status === "needs_login") return { status: "needs_login" };
   if (platform === "wechat") {
     const [account] = await chrome.scripting.executeScript({
       target: { tabId: tab.id }, world: "MAIN", func: readWechatCreatorAccount, args: [target.origin],
     }).catch(() => []);
     if (account?.result?.status === "logged_in" && account.result.id) return account.result;
   }
+  const frames = await read(true).catch(() => read(false)).catch(() => []);
+  if (frames.find(item => item.frameId === 0)?.result?.status === "needs_login") return { status: "needs_login" };
   const results = frames.map(item => item.result);
   return results.find(item => item?.status === "logged_in" && item.id) ??
     results.find(item => item?.status === "logged_in") ??
@@ -162,20 +173,46 @@ export async function withTabEditRetry(edit) {
   }
 }
 
+export async function openWechatPublisherTab(url, timeout = 25000) {
+  let timer;
+  try {
+    return await Promise.race([
+      withTabEditRetry(() => chrome.tabs.create({ url, active: true })),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("视频号助手发布页未能打开，视频尚未上传。请在工作台重试同步。")), timeout);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function verifyPublisherAccount(tabId, platform, expectedId) {
   const { upload, home, identity: identityUrl = home } = ACCOUNT_PLATFORMS[platform];
   const target = new URL(upload);
-  const tab = await chrome.tabs.get(tabId);
-  const current = await readTabAccount(tab, target, platform);
-  if (current.id) return current.id === expectedId;
-  if (current.status === "needs_login") return false;
+  const delayedIdentity = platform === "douyin" || platform === "wechat";
+  let tab = await chrome.tabs.get(tabId);
+  const currentDeadline = Date.now() + (platform === "wechat" ? 3500 : 0);
+  while (true) {
+    const current = await readTabAccount(tab, target, platform);
+    if (current.id) return current.id === expectedId;
+    if (tab.url && isLoginUrl(new URL(tab.url))) return false;
+    if (Date.now() >= currentDeadline) {
+        if (!delayedIdentity && current.status === "needs_login") return false;
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 350));
+    tab = await chrome.tabs.get(tabId);
+  }
   const identity = await withTabEditRetry(() => chrome.tabs.create({ url: identityUrl, active: false, windowId: tab.windowId }));
   try {
-    const end = Date.now() + (platform === "wechat" ? 15000 : 8500);
+    const end = Date.now() + (delayedIdentity ? 15000 : 8500);
     while (Date.now() < end) {
-      const check = await readTabAccount(await chrome.tabs.get(identity.id), target, platform);
+      const identityTab = await chrome.tabs.get(identity.id);
+      const check = await readTabAccount(identityTab, target, platform);
       if (check.id) return check.id === expectedId;
-      if (check.status === "needs_login") return false;
+      if (check.status === "needs_login" &&
+          (!delayedIdentity || (identityTab.url && isLoginUrl(new URL(identityTab.url))))) return false;
       await new Promise(resolve => setTimeout(resolve, 350));
     }
     return false;

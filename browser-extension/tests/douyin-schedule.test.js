@@ -68,6 +68,22 @@ test("Douyin only forwards a scheduled publication when the native time matches"
   dateField.value = "2020-01-01 12:00";
   assert.equal((await inspectDouyinEditor(task)).notClicked, true);
   dateField.value = dateText;
+  const dialogSelector = '[role="dialog"], .semi-modal, .dy-creator-content-modal-content';
+  fields[dialogSelector] = [element({ innerText: "", getClientRects: () => [{ width: 0, height: 0 }] })];
+  assert.deepEqual(await inspectDouyinEditor({ ...task, click: false }), { videoId });
+  const closedCover = element({ innerText: "设置横封面 完成", getClientRects: () => [{ width: 1122, height: 658 }],
+    classList: { contains: name => name === "dy-creator-content-modal-content-animate-hide" } });
+  fields[dialogSelector] = [closedCover];
+  assert.deepEqual(await inspectDouyinEditor({ ...task, click: false }), { videoId });
+  fields[dialogSelector] = [element({ innerText: "封面处理中", getClientRects: () => [{ width: 300, height: 160 }] })];
+  assert.equal((await inspectDouyinEditor({ ...task, click: false })).waiting, true);
+  assert.equal((await inspectDouyinEditor(task)).notClicked, true);
+  fields[dialogSelector][0].innerText = "请完成滑块验证";
+  fields[dialogSelector].push(closedCover);
+  assert.equal((await inspectDouyinEditor({ ...task, click: false })).waiting, false);
+  assert.equal((await inspectDouyinEditor(task)).notClicked, true);
+  assert.equal(sent, 0);
+  delete fields[dialogSelector];
   assert.deepEqual(await inspectDouyinEditor(task), { scheduleMismatch: true });
   assert.equal(sent, 0);
   timing = at.getTime() / 1000;

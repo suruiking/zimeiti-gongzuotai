@@ -218,20 +218,79 @@
   border-radius: 8px;
 }
 .publish-platform-option {
-  position: relative;
-  min-height: 52px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 5px;
+  padding: 0;
   line-height: 1.35;
+}
+.publish-platform-select {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 8px 9px 0;
   cursor: pointer;
+}
+.publish-account-login {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px 6px;
+  min-width: 0;
+  padding: 0 9px 8px;
+  font-size: 11px;
+}
+.publish-account-login .account-login-state { font-size: inherit; }
+.publish-login-button {
+  --login-button-fill: #fffefa;
+  --login-button-hover: #eef3ff;
+  --login-button-edge: #b1bdd6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid var(--login-button-edge);
+  border-radius: 6px;
+  background: var(--login-button-fill);
+  color: var(--publish-blue);
+  font: inherit;
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.publish-login-button:is([data-state="needs_login"], [data-state="wrong_account"]) {
+  --login-button-fill: #fff2ca;
+  --login-button-hover: #ffe6a2;
+  --login-button-edge: #c5a35e;
+  color: #634315;
+}
+.publish-login-button:hover:not(:disabled) {
+  background: var(--login-button-hover);
+  border-color: currentColor;
+}
+.publish-login-button:focus-visible {
+  outline: 2px solid var(--publish-blue);
+  outline-offset: 2px;
+}
+.publish-check-login {
+  flex-basis: 100%;
+  justify-content: flex-start;
+  padding: 0;
 }
 .publish-platform-option:hover, .publish-platform-option:has(:checked) {
   border-color: #a9c5ef;
   background: var(--publish-tint);
 }
-.publish-platform-option:has(:focus-visible) {
+.publish-platform-option:has(input:focus-visible) {
   outline: 2px solid var(--publish-blue);
   outline-offset: 2px;
 }
-.publish-platform-option input {
+.publish-platform-select input {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -290,6 +349,12 @@
   background: #f8fbff;
 }
 .publish-editor .publish-footer button { min-height: 40px; }
+.publish-review .publish-footer { position: static; }
+.publish-video-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.publish-video-drafts { margin-bottom: 12px; }
+.publish-task-cover { margin: 0 0 8px; font-size: 12px; }
+.publish-task-cover img { display: block; width: 96px; height: 72px; object-fit: contain; }
+.publish-video-drafts button { max-width: 100%; overflow-wrap: anywhere; }
 .publish-review .publish-preview-copy p { max-width: 72ch; }
 .publish-draft-state { color: var(--publish-muted); font-size: 12px; }
 .publish-footer .field-error { flex: 0 0 100%; margin: 0; }
@@ -330,6 +395,14 @@
 }
 .publish-mode label { display: flex; gap: 7px; align-items: center; color: var(--publish-ink); cursor: pointer; }
 .publish-mode input { accent-color: var(--publish-blue); margin: 0; }
+.publish-mode input[type="text"] {
+  min-width: 0;
+  flex: 1;
+  padding: 6px 8px;
+  border: 1px solid var(--publish-line);
+  border-radius: 6px;
+  color: var(--publish-ink);
+}
 .publish-mode small { font-size: 11px; line-height: 1.5; }
 
 .publish-record-toolbar, .publish-record-filters {
@@ -443,7 +516,7 @@
 .publish-table .status[data-state="scheduled"] { color: #28518b; background: #e9f1ff; }
 .publish-table .status[data-state="cancelled"] { color: #536781; background: #eef1f5; }
 .publish-table .status[data-state="deleted"] { color: #536781; background: #eef1f5; }
-.publish-table .status[data-state="uncertain"] { color: #855215; background: #fff1df; }
+.publish-table .status:is([data-state="uncertain"], [data-state="launch_failed"]) { color: #855215; background: #fff1df; }
 .publish-table .status:is([data-state="submitted"], [data-state="submitting"]) { color: #355785; background: #edf3fb; }
 .publish-state-count { margin-left: 2px; font-variant-numeric: tabular-nums; }
 .publish-table th:last-child, .publish-operation { text-align: right; }
@@ -549,3 +622,7 @@
 }
 
 .ops-view-tabs { margin-bottom: 14px; }
+.work-data-scope { display:flex; flex-wrap:wrap; align-items:center; gap:10px 16px; margin:0 0 14px; font-size:13px; }
+.work-data-scope select { background:var(--paper,#fff); color:inherit; border:1px solid var(--ink,#222); border-radius:7px; padding:7px 10px; font:inherit; }
+.work-data-scope b { color:#3439ac; font-variant-numeric:tabular-nums; }
+.work-data-scope small { font-size:12px; color:var(--muted); }

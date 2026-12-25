@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import FollowerOverview, { type FollowerCard } from './FollowerOverview.vue'
 import OperationsSpotlight from './OperationsSpotlight.vue'
 import FollowerSummary from './FollowerSummary.vue'
@@ -9,7 +9,7 @@ import PublishThumbnail from './PublishThumbnail.vue'
 import { platformIcons } from './platformIcons'
 
 type Metric = { views: number | null; likes: number | null; comments: number | null; shares: number | null; observed_at: string }
-type Work = { id: string; title: string; platform: string; account_label?: string }
+type Work = { id: string; title: string; platform: string; account_id?: string; account_label?: string }
 type Entry = { batchId: string; metricsId: string; work: Work; assetId: string; coverUrl?: string; coverId?: string; date: string; publishedAt?: string; scheduledAt?: string; confirmedSchedule?: string; state: string; status: string }
 type Overview = {
   start_date: string; end_date: string; new_views: number | null; views_days: number;
@@ -19,43 +19,64 @@ type Overview = {
 }
 const props = defineProps<{
   overview?: Overview; overviewError: string; followers: FollowerCard[]; followerError: string;
-  entries: Entry[]; platforms: { id: string; name: string }[]; metrics: Record<string, Metric>;
+  platform: string; entries: Entry[]; platforms: { id: string; name: string }[]; metrics: Record<string, Metric>;
   loading: boolean; error: string; collecting: boolean; collectNotice: string;
   accounts: { id: string; platform: string; label: string; status: string; count: number; checked_at: string }[]
 }>()
 defineEmits<{ refresh: []; collect: []; details: [id: string]; records: [] }>()
-const platform = ref('')
+const platform = computed(() => props.platform)
 const rank = ref<'views' | 'likes' | 'comments'>('views')
 const format = (value: number | null | undefined) => value == null ? '—' : value.toLocaleString('zh-CN')
 const name = (id: string) => props.platforms.find(item => item.id === id)?.name ?? id
 const scope = computed(() => props.entries.filter(item => !platform.value || item.work.platform === platform.value))
 const published = computed(() => scope.value.filter(item => item.state === 'published'))
-const snapshots = computed(() => published.value.flatMap(item => props.metrics[item.metricsId] ?? []))
 const stats = computed(() => {
   const overview = props.overview
+  const dates = published.value.map(row => Date.parse(row.publishedAt ?? '')).filter(Number.isFinite)
+  const start = Date.parse(overview?.start_date + 'T00:00:00+08:00')
+  const end = Date.parse(overview?.end_date + 'T00:00:00+08:00') + 86400000
+  const recent = dates.filter(date => date >= start && date < end && date <= Date.now())
   return [
-    { key: 'views', label: '新增播放', period: '近 7 天', value: overview?.new_views,
+    { key: 'views', label: '全平台新增播放', period: '近 7 天', value: overview?.new_views,
       note: overview?.views_days ? `已记录 ${overview.views_days}/7 天的可比增量` : '等待连续两天的播放快照' },
-    { key: 'followers', label: '净增粉丝', period: '近 7 天', value: overview?.net_followers,
+    { key: 'followers', label: '全平台净增粉丝', period: '近 7 天', value: overview?.net_followers,
       note: overview?.follower_accounts ? `来自 ${overview.follower_accounts} 个可比账号` : '等待粉丝历史快照' },
-    { key: 'interactions', label: '新增互动', period: '近 7 天', value: overview?.new_interactions,
+    { key: 'interactions', label: '全平台新增互动', period: '近 7 天', value: overview?.new_interactions,
       note: overview?.interaction_days
         ? `赞评转净增 · ${overview.interaction_days}/7 天可比`
         : '等待赞、评论、转发历史快照',
       detail: overview?.interaction_rate == null ? '' : `互动率 ${overview.interaction_rate.toFixed(1)}%` },
-    { key: 'works', label: '发布作品', period: '近 7 天', value: overview?.new_works,
-      note: overview?.dated_works ? `已核对 ${format(overview.dated_works)} 条作品发布时间` : '等待同步作品发布时间' },
+    { key: 'works', label: '近 7 天发布作品', period: '近 7 天',
+      value: overview && (dates.length || !published.value.length) ? recent.length : null,
+      note: `当前筛选 · ${dates.length}/${published.value.length} 条有发布时间` },
   ]
 })
 const pending = computed(() => scope.value.filter(item => !['published', 'cancelled', 'deleted'].includes(item.state)))
-const waiting = computed(() => pending.value.filter(item => ['review', 'uncertain', 'failed', 'ready', 'cover_pending', 'retry_check', 'retry_confirm'].includes(item.state)))
-const scheduled = computed(() => pending.value.filter(item => item.state === 'scheduled' || (item.state === 'submitted' && item.status.includes('已预约'))))
+const progress = computed(() => {
+  const now = Date.now()
+  const buckets: Record<string, Entry[]> = { '已预约': [], '待提交': [], '处理中': [], '需核对': [] }
+  for (const item of pending.value) {
+    const key = item.state === 'submitted' && item.confirmedSchedule
+      ? Date.parse(item.confirmedSchedule) > now ? '已预约' : '需核对'
+      : item.state === 'ready' ? '待提交'
+      : ['submitted','review','scheduled','syncing','queued','submitting','retry_check'].includes(item.state) ? '处理中' : '需核对'
+    buckets[key]!.push(item)
+  }
+  buckets['已预约']!.sort((a,b) => Date.parse(a.confirmedSchedule!) - Date.parse(b.confirmedSchedule!))
+  return buckets
+})
+const chosen = ref('')
+watch(platform, () => { chosen.value = '' })
+const category = computed(() => chosen.value || Object.keys(progress.value).find(key => progress.value[key]!.length) || '已预约')
+const visibleTasks = computed(() => progress.value[category.value] ?? [])
+const appointment = (time: string) => new Date(time).toLocaleString('zh-CN', {
+  timeZone: 'Asia/Shanghai', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false,
+})
 const ranking = computed(() => [...published.value].sort((a, b) => {
   const av = props.metrics[a.metricsId]?.[rank.value] ?? -1
   const bv = props.metrics[b.metricsId]?.[rank.value] ?? -1
   return bv - av || b.date.localeCompare(a.date)
 }).slice(0, 8))
-const observed = computed(() => snapshots.value.map(item => item.observed_at).sort().at(-1))
 const timestamp = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone:'Asia/Shanghai',hour12:false })
 const shortDate = (value: string) => value.slice(5).replace('-', '/')
 </script>
@@ -63,26 +84,20 @@ const shortDate = (value: string) => value.slice(5).replace('-', '/')
 <template>
   <section class="ops-board" aria-label="视频运营总览" :aria-busy="loading">
     <div class="ops-controls">
-      <p>{{ observed ? '最近采集 ' + timestamp(observed) : '暂无作品快照' }}</p>
-      <label>平台
-        <select v-model="platform">
-          <option value="">全部平台</option>
-          <option v-for="item in platforms" :key="item.id" :value="item.id">{{ item.name }}</option>
-        </select>
-      </label>
+      <p>作品按账号统计，播放量矩阵按发布批次合并。</p>
       <button type="button" :disabled="loading" @click="$emit('refresh')">{{ loading ? '加载中…' : '刷新看板' }}</button>
-      <button type="button" class="ops-collect" :disabled="collecting" @click="$emit('collect')">{{ collecting ? '正在启动…' : '立即采集' }}</button>
+      <button type="button" class="ops-collect" :disabled="collecting" @click="$emit('collect')">{{ collecting ? '采集中…' : '立即采集' }}</button>
     </div>
     <p v-if="collectNotice" role="status" class="ops-collector-notice">{{ collectNotice }}</p>
     <p v-if="error" class="ops-error" role="alert">{{ error }}</p>
     <div class="ops-hero">
-      <OperationsSpotlight :entries="entries" :metrics="metrics" :platforms="platforms"
+      <OperationsSpotlight :entries="scope" :accounts="accounts" :collecting="collecting" :metrics="metrics" :platforms="platforms"
         @details="$emit('details', $event)" @records="$emit('records')" />
       <FollowerSummary :cards="followers" :platforms="platforms" />
     </div>
     <section aria-labelledby="ops-overview-heading" class="ops-overview">
       <div class="ops-overview-heading">
-        <h2 id="ops-overview-heading">近 7 天 · 全平台概览</h2>
+        <h2 id="ops-overview-heading">近 7 天 · 运营概览</h2>
         <span v-if="overview">{{ shortDate(overview.start_date) }} – {{ shortDate(overview.end_date) }} · 北京时间</span>
       </div>
       <p v-if="overviewError" class="ops-error" role="alert">{{ overviewError }}</p>
@@ -117,14 +132,24 @@ const shortDate = (value: string) => value.slice(5).replace('-', '/')
       </section>
       <section class="ops-panel ops-tasks">
         <header><h2>发布进度</h2><button type="button" @click="$emit('records')">查看发布记录</button></header>
-        <div class="ops-task-stats"><span>已预约 <strong>{{ scheduled.length }}</strong></span><span>需核对 <strong>{{ waiting.length }}</strong></span></div>
-        <ul v-if="pending.length">
-          <li v-for="item in pending.slice(0, 5)" :key="item.work.id">
-            <span><strong>{{ item.work.title }}</strong><small>{{ name(item.work.platform) }}</small></span>
-            <span class="ops-state" :data-state="item.state">{{ item.status }}</span>
+        <div class="ops-task-stats" role="group" aria-label="按账号任务查看发布进度">
+          <button v-for="(items, label) in progress" :key="label" type="button"
+            :aria-pressed="category === label" @click="chosen = String(label)">{{ label }} <strong>{{ items.length }}</strong></button>
+        </div>
+        <ul v-if="visibleTasks.length">
+          <li v-for="item in visibleTasks" :key="item.work.id">
+            <PublishThumbnail :asset-id="item.assetId" :cover-id="item.coverId" />
+            <span class="task-identity">
+              <strong :title="item.work.title">{{ item.work.title || '未命名视频' }}</strong>
+              <small>
+                <img v-if="platformIcons[item.work.platform]" :src="platformIcons[item.work.platform]" alt="" />
+                <span :title="item.work.account_label">{{ name(item.work.platform) }}<template v-if="item.work.account_label"> · {{ item.work.account_label }}</template></span>
+              </small>
+            </span>
+            <span class="ops-state" :data-state="item.state">{{ category === '已预约' && item.confirmedSchedule ? appointment(item.confirmedSchedule) : item.status }}</span>
           </li>
         </ul>
-        <p v-else class="ops-empty">暂无待处理发布任务。</p>
+        <p v-else class="ops-empty">暂无「{{ category }}」任务。</p>
       </section>
     </div>
     <section v-if="accounts.length" class="ops-panel ops-platforms">
@@ -184,7 +209,22 @@ small, .ops-controls p, header p, .ops-empty { color:var(--ops-muted); font-size
 .ops-work { display:flex; align-items:center; gap:10px; text-align:left; color:inherit; background:none; border:none; padding:0; font:inherit; }
 .ops-work:hover strong { color:var(--ops-blue); text-decoration:underline; }
 .ops-ranking li small,.ops-tasks li small { display:block; margin-top:3px; }
-.ops-task-stats { display:flex; gap:18px; margin:12px 0; font-size:13px; }
+.ops-task-stats { display:flex; flex-wrap:wrap; gap:6px; margin:12px 0; }
+.ops-task-stats button { border:1px solid var(--ops-border); background:white; color:inherit; padding:5px 7px; border-radius:6px; font-size:12px; }
+.ops-task-stats button[aria-pressed="true"] { background:var(--memphis-yellow); border-color:var(--ink); box-shadow:1px 1px var(--ink); }
+.ops-tasks ul { max-height:340px; overflow:auto; container-type:inline-size; }
+.ops-tasks li { display:grid; grid-template-columns:62px minmax(0,1fr) fit-content(34%); gap:10px; padding:10px 0; }
+.ops-tasks .publish-thumbnail { height:46px; border-radius:7px; }
+.task-identity strong, .task-identity small span { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.task-identity strong { font-size:14px; line-height:1.45; }
+.ops-tasks .task-identity small { display:flex; align-items:center; gap:5px; font-size:12px; margin-top:5px; }
+.task-identity img { width:16px; height:16px; flex:none; border-radius:4px; }
+.ops-tasks .ops-state { white-space:normal; text-align:center; text-wrap:balance; }
+@container (max-width:355px) {
+  .ops-tasks li { grid-template-columns:58px minmax(0,1fr); gap:5px 9px; }
+  .ops-tasks .publish-thumbnail { grid-row:span 2; }
+  .ops-tasks .ops-state { grid-column:2; justify-self:start; }
+}
 .ops-task-stats strong { margin-left:4px; color:var(--ops-blue); }
 .ops-state { background:#e8effa; color:#254b7e; border-radius:6px; padding:4px 7px; font-size:12px; white-space:nowrap; }
 .ops-state:is([data-state="failed"],[data-state="uncertain"],[data-state="review"],[data-state="ready"]) { background:#fff0d8; color:#865011; }

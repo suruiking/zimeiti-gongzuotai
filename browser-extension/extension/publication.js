@@ -1,4 +1,5 @@
-import { verifyPublisherAccount } from "./workbench-accounts.js";
+import { appendTagsToDescription } from "./shared/payload.js";
+import { prepareBilibiliCreatorTab, verifyPublisherAccount } from "./workbench-accounts.js";
 
 export const managementPages = {
   wechat: "https://channels.weixin.qq.com/platform/post/list",
@@ -21,7 +22,8 @@ export async function readWorkRows(platform, management, collect = false, page =
     return Number.isFinite(timestamp) && timestamp > 0 ? (timestamp >= 1e12 ? timestamp : timestamp * 1000) : null;
   };
   const scheduledTime = text => {
-    const date = text.match(/(?:定时发布|定时发表|定时投稿|已预约|将于)\s*(?:于|时间[：:]?)?\s*(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})日?\s*(\d{1,2}):(\d{2})/);
+    const date = text.match(/(?:定时发布|定时发表|定时投稿|已预约|将于)\s*(?:于|时间[：:]?)?\s*(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})日?\s*(\d{1,2}):(\d{2})/) ??
+      text.match(/(\d{4})[-年/.](\d{1,2})[-月/.](\d{1,2})日?\s*(\d{1,2}):(\d{2})\s*(?:定时发布|定时发表|定时投稿|已预约)/);
     return date ? Date.UTC(+date[1], +date[2]-1, +date[3], +date[4]-8, +date[5]) : null;
   };
   const deletionLabel = text => /^(?:笔记|作品|视频|稿件)?已删除$/.test((text || "").trim());
@@ -55,8 +57,8 @@ export async function readWorkRows(platform, management, collect = false, page =
   }
   if (path !== new URL(management).pathname) return [];
   if (platform === "bilibili") {
-    const response = await fetch("/x/web/archives?status=is_pubing%2Cpubed%2Cnot_pubed&pn=" + (collect ? page : 1) + "&ps=50&coop=1",
-      { credentials: "same-origin", redirect: "error", signal: AbortSignal.timeout(5000) });
+    const response = await fetch("/x/web/archives?status=is_pubing%2Cpubed%2Cnot_pubed&pn=" + page + "&ps=50&coop=1",
+      { credentials: "same-origin", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5000) });
     if (!response.ok) {
       if (collect) throw new Error("作品列表读取失败");
       return [];
@@ -67,8 +69,9 @@ export async function readWorkRows(platform, management, collect = false, page =
       return [];
     }
     return data.data.arc_audits.map(({ Archive: a, stat }) => {
-      const scheduled = millis(a?.dtime);
       const labels = a?.state_desc || "";
+      const scheduled = millis(a?.dtime) || (/定时|预约/.test(labels)
+        ? scheduledTime(labels) || [millis(a?.ptime), millis(a?.pubdate)].find(time => time > Date.now()) : null);
       const reserved = scheduled && (scheduled > Date.now() || /定时|预约/.test(labels));
       const status = deletionLabel(labels) ? "deleted"
         : a?.state === -2 || /审核不通过|未通过审核|投稿失败/.test(labels) ? "failed"
@@ -207,12 +210,21 @@ export function matchWork(task, rows) {
   const earliest = Date.parse(task.created_at || task.submitted_at) - 60000;
   const latest = Date.now() + 300000;
   const planned = Date.parse(task.scheduled_at);
+  // A manual recovery can remove punctuation rejected by the creator form.
+  // Require the full description, the equivalent title and the normal time checks.
+  const wechatTitleKey = value => norm(value).normalize("NFKC").replace(/[\s\p{P}]+/gu, "");
+  const sameDescription = row => Boolean(norm(task.description)) &&
+    [task.description, appendTagsToDescription(task.description, task.tags)].some(value => norm(value) === norm(row.description));
+  const correctedWechatTitle = row => task.platform === "wechat" && task.manual &&
+    norm(task.title) && norm(row.title) !== norm(task.title) &&
+    wechatTitleKey(task.title) === wechatTitleKey(row.title) &&
+    sameDescription(row);
   const priority = row => {
     if (task.work_id) return row.id === task.work_id ? 4 : 0;
     const nameMatches = typeof row.title === "string" && norm(task.title) && norm(row.title) === norm(task.title);
-    const textMatches = task.platform === "wechat" && !norm(row.title) && norm(task.description) &&
-      norm(row.description) === norm(task.description);
-    if (!(nameMatches || textMatches) || !(row.time > 0)) return 0;
+    const textMatches = task.platform === "wechat" && !norm(row.title) && sameDescription(row);
+    if (!(nameMatches || textMatches || correctedWechatTitle(row)) || !(row.time > 0)) return 0;
+    if (task.strict_creation && !(row.created_at >= earliest && row.created_at <= latest)) return 0;
     if (row.status === "submitted") {
       if (Math.abs(row.time - planned) < 60000) return 3;
       return task.manual && row.created_at >= earliest && row.created_at <= latest && row.time >= row.created_at ? 2 : 0;
@@ -232,8 +244,16 @@ export function matchWork(task, rows) {
   if (row.status === "published" && (row.time > latest || planned > Date.now() && !task.manual && !task.work_id)) return null;
   return { work_id: row.id, status: row.status, share_url: row.share_url || "", observed_at: row.time ? new Date(row.time).toISOString() : null,
     ...(task.attempt_id && { attempt_id: task.attempt_id }),
-    ...(task.platform === "wechat" && !norm(row.title) && { matched_by_description: true }),
+    ...(task.platform === "wechat" && (!norm(row.title) || correctedWechatTitle(row)) && { matched_by_description: true }),
     ...(row.created_at && { platform_created_at: new Date(row.created_at).toISOString() }) };
+}
+
+function confirmsEmptyWorkList(platform, management) {
+  const expected = new URL(management);
+  if (location.origin !== expected.origin || location.pathname.replace(/\/$/, "") !== expected.pathname) return false;
+  const root = platform === "wechat" ? document.querySelector("wujie-app")?.shadowRoot ?? document : document;
+  const text = root.body?.innerText || root.textContent || "";
+  return /^(?:暂无作品|暂无视频|暂无笔记|暂无稿件|暂无投稿|一个稿件都没有，请换个筛选条件)$/m.test(text);
 }
 
 export async function readPublication(task, reuseRecent = false, windowId) {
@@ -245,9 +265,11 @@ export async function readPublication(task, reuseRecent = false, windowId) {
     const cached = recentManagementRows.get(key);
     if (cached && Date.now() - cached.at < 15000) {
       const match = matchWork(task, cached.rows);
-      return match ?? { note: "已查平台作品管理，暂未找到唯一匹配的作品。" };
+      if (match) return match;
+      if (platform !== "bilibili" || !task.scheduled_at) return { note: "已查平台作品管理，暂未找到唯一匹配的作品。", completed: true };
     }
   }
+  if (platform === "bilibili") await prepareBilibiliCreatorTab();
   const { id: tabId } = await chrome.tabs.create({ url, active: false, windowId });
   try {
     for (let i = 0; i < 32; i++) {
@@ -257,25 +279,38 @@ export async function readPublication(task, reuseRecent = false, windowId) {
     }
     if (!await verifyPublisherAccount(tabId, platform, task.account_id)) throw new Error("未能核对绑定账号，请检查官网登录状态");
     let lastRows = [];
-    for (let i = 0; i < 10; i++) {
+    const rounds = platform === "bilibili" ? (task.scheduled_at ? 4 : 1) : 10;
+    for (let i = 0; i < rounds; i++) {
       const frames = await chrome.scripting.executeScript({ target: { tabId, allFrames: platform === "wechat" }, world: ["douyin", "wechat"].includes(platform) ? "MAIN" : "ISOLATED",
         func: readWorkRows, args: [platform, url] });
       const rows = frames.flatMap(f => f.result || []);
+      if (platform === "bilibili" && task.scheduled_at && rows.length >= 50 && !matchWork(task, rows)) {
+        for (let page = 2; page <= 3; page++) {
+          const [frame] = await chrome.scripting.executeScript({ target: { tabId }, func: readWorkRows,
+            args: [platform, url, false, page] });
+          rows.push(...(frame?.result ?? []));
+          if ((frame?.result?.length ?? 0) < 50 || matchWork(task, rows)) break;
+        }
+      }
       if (rows.length) {
         lastRows = rows;
         recentManagementRows.set(key, { at: Date.now(), rows });
       }
       const match = matchWork(task, rows);
       if (match) return match;
-      if (platform === "bilibili") break;
-      await new Promise(resolve => setTimeout(resolve, 800));
+      if (i + 1 < rounds) await new Promise(resolve => setTimeout(resolve, platform === "bilibili" ? 1500 : 800));
     }
     const norm = value => String(value || "").normalize("NFKC").replace(/[\s\u200B\uFEFF]+/g, "");
     const matching = lastRows.filter(row => norm(row.title) === norm(task.title) || task.work_id && row.id === task.work_id);
-    const note = !lastRows.length ? "作品管理页尚未读取到作品"
-      : !matching.length ? `已读取 ${lastRows.length} 条作品，未找到同标题作品`
+    if (!lastRows.length) {
+      const frames = await chrome.scripting.executeScript({ target: { tabId }, func: confirmsEmptyWorkList, args: [platform, url] }).catch(() => []);
+      return frames.some(frame => frame.result === true)
+        ? { note: "平台作品列表显示暂无作品。", completed: true }
+        : { note: "作品管理页尚未读取到作品，请稍后回查。", completed: false };
+    }
+    const note = !matching.length ? `已读取 ${lastRows.length} 条作品，未找到同标题作品`
       : `找到 ${matching.length} 条同名作品，编号 ${matching.filter(row => row.id).length} 条、有效时间 ${matching.filter(row => row.time > 0 && row.time <= Date.now()).length} 条、明确状态 ${matching.filter(row => row.status).length} 条，暂时无法唯一核实`;
-    return { note };
+    return { note, completed: true };
   } finally {
     await chrome.tabs.remove(tabId).catch(() => {});
   }

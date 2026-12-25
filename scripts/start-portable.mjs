@@ -54,6 +54,7 @@ async function start() {
         ...process.env,
         PUBLISH_DATA_DIR: data,
         WORKBENCH_INSTANCE: instance,
+        WORKBENCH_PORT: String(port),
       };
       delete env.PUBLISH_DATABASE_URL;
       child = spawn(join(root, "runtime", "python", "python.exe"), [

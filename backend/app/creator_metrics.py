@@ -12,9 +12,10 @@ from sqlalchemy import ForeignKey, UniqueConstraint, and_, func, inspect, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
-from .accounts import PlatformAccount, account_profile_key, lock_publish_accounts
+from .accounts import (ACCOUNT_ID_CONFLICT, PlatformAccount, account_identity_taken, account_profile_key,
+                       duplicate_account_identities, lock_publish_accounts)
 from .followers import FollowerRefresh
-from .services import Base, DeletedBatch, PlatformSync, Task, engine, mark_work_deleted
+from .services import Base, DeletedBatch, PlatformSync, Task, engine, mark_work_deleted, workbench_port
 from .work_metrics import SHANGHAI, router
 
 PLATFORM_IDS = {
@@ -162,8 +163,10 @@ def metric_accounts(x_zolytech_sync: Literal["1"] = Header(), x_zolytech_profile
     with Session(engine) as db:
         accounts = db.scalars(select(PlatformAccount).where(
             PlatformAccount.platform.in_(PLATFORM_IDS), PlatformAccount.external_id != ""))
+        conflicts = duplicate_account_identities(db)
         return [{"id": a.id, "platform": a.platform, "external_id": a.external_id} for a in accounts
-                if account_profile_key(a.id, a.platform) == x_zolytech_profile]
+                if account_profile_key(a.id, a.platform) == x_zolytech_profile
+                and (a.platform, a.external_id) not in conflicts]
 
 
 @router.get("/creator-metrics/progress")
@@ -177,22 +180,34 @@ def collection_progress(x_zolytech_sync: Literal["1"] = Header(), x_zolytech_pro
                                             FollowerRefresh.external_id == PlatformAccount.external_id))
             .where(PlatformAccount.platform.in_(PLATFORM_IDS), PlatformAccount.external_id != "")
         )
+        conflicts = duplicate_account_identities(db)
         return [{"works": works, "followers": followers} for account, works, followers in rows
-                if account_profile_key(account.id, account.platform) == x_zolytech_profile]
+                if account_profile_key(account.id, account.platform) == x_zolytech_profile
+                and (account.platform, account.external_id) not in conflicts]
 
 
 @router.post("/creator-metrics/open")
 def open_creator_collectors():
+    account_ids = []
     profiles = set()
+    blocked = []
     with Session(engine) as db:
         accounts = db.scalars(select(PlatformAccount).where(
             PlatformAccount.platform.in_(PLATFORM_IDS), PlatformAccount.external_id != ""))
+        conflicts = duplicate_account_identities(db)
         for account in accounts:
-            profile = account_profile_key(account.id, account.platform)
-            profiles.add(profile)
+            if (account.platform, account.external_id) in conflicts:
+                blocked.append(f"{account.nickname or account.label}（{account.external_id}）：账号 ID 重复登记")
+            else:
+                account_ids.append(account.id)
+                profiles.add(account_profile_key(account.id, account.platform))
+    if not profiles and not blocked:
+        blocked.append("请先在账号管理登录并登记抖音、视频号、小红书或 B 站账号，再采集作品数据。")
+    port = workbench_port()
+    started_at = datetime.now(timezone.utc).isoformat()
     for profile in profiles:
-        request_collection(8000, profile)
-    return {"windows": len(profiles), "blocked": []}
+        request_collection(port, profile)
+    return {"windows": len(profiles), "blocked": blocked, "account_ids": account_ids, "started_at": started_at}
 
 
 def collection_profiles_due(db: Session, cutoff: str):
@@ -205,7 +220,10 @@ def collection_profiles_due(db: Session, cutoff: str):
         .where(PlatformAccount.platform.in_(PLATFORM_IDS), PlatformAccount.external_id != "")
     )
     result = set()
+    conflicts = duplicate_account_identities(db)
     for account, works, followers in rows:
+        if (account.platform, account.external_id) in conflicts:
+            continue
         profile = account_profile_key(account.id, account.platform)
         if not works or not followers or min(works, followers) <= cutoff:
             result.add(profile)
@@ -224,6 +242,8 @@ def store_creator_metrics(account_id: str, body: CreatorReport, x_zolytech_sync:
         if not account or account.platform not in PLATFORM_IDS or account.external_id != body.external_id or (
                 account_profile_key(account.id, account.platform) != x_zolytech_profile):
             raise HTTPException(409, "采集账号与工作台登记不一致")
+        if account_identity_taken(db, account, account.external_id):
+            raise HTTPException(409, ACCOUNT_ID_CONFLICT)
         pattern, prefix = PLATFORM_IDS[account.platform]
         if (body.status in {"ok", "partial"}) != bool(body.works):
             raise HTTPException(422, "采集状态与作品数据不一致")
@@ -233,7 +253,7 @@ def store_creator_metrics(account_id: str, body: CreatorReport, x_zolytech_sync:
                 CreatorWork.external_id == account.external_id, CreatorWork.work_id.in_(deleted_ids),
                 CreatorWork.deleted_at == "").values(deleted_at=now.isoformat()))
             tasks = db.scalars(select(Task).where(Task.account_id == account.id, Task.platform == account.platform,
-                Task.status == "published", Task.platform_work_id.in_(deleted_ids),
+                Task.status.in_(("published", "submitted", "review")), Task.platform_work_id.in_(deleted_ids),
                 (Task.publish_account_id == "") | (Task.publish_account_id == account.external_id),
                 ~Task.batch_id.in_(select(DeletedBatch.batch_id))))
             for task in tasks:
@@ -279,6 +299,7 @@ def creator_metrics():
     with Session(engine) as db:
         accounts = list(db.scalars(select(PlatformAccount).where(PlatformAccount.platform.in_(PLATFORM_IDS))))
         configs = {(a.platform, a.external_id): a for a in accounts if a.external_id}
+        conflicts = duplicate_account_identities(db)
         reports = {row.account_id: row for row in db.scalars(select(CreatorRefresh))}
         latest = select(CreatorSnapshot.work_id, func.max(CreatorSnapshot.day).label("day")).group_by(
             CreatorSnapshot.work_id).subquery()
@@ -288,18 +309,21 @@ def creator_metrics():
                 (CreatorSnapshot.work_id == CreatorWork.id) & (CreatorSnapshot.day == latest.c.day)).where(
                 CreatorWork.deleted_at == "", ~select(Task.id).where(Task.platform == CreatorWork.platform, Task.platform_work_id == CreatorWork.work_id,
                                        Task.status == "deleted").exists())):
-            account = configs.get((work.platform, work.external_id))
+            identity = (work.platform, work.external_id)
+            account = configs.get(identity)
             if account:
+                label = f"ID {work.external_id}（重复登记）" if identity in conflicts else account.nickname or account.label
                 snapshots[work.id] = dict(id=work.id, platform=work.platform, title=work.title or "未命名作品",
-                    work_id=work.work_id, account_label=account.nickname or account.label, url=work.url,
+                    work_id=work.work_id, account_id=account.id, account_label=label, url=work.url,
                     published_at=work.published_at, cover_url=work.cover_url, observed_at=stats.observed_at,
                     **{key: getattr(stats, key) for key in METRICS})
         statuses = []
         for account in accounts:
             report = reports.get(account.id)
+            conflict = (account.platform, account.external_id) in conflicts
             current = report and report.external_id == account.external_id
             statuses.append(dict(id=account.id, platform=account.platform, label=account.nickname or account.label,
-                status=report.status if current else "pending" if account.external_id else "unbound",
+                status="account" if conflict else report.status if current else "pending" if account.external_id else "unbound",
                 count=report.count if current else 0, checked_at=report.checked_at if current else ""))
         return {"works": list(snapshots.values()), "accounts": statuses}
 

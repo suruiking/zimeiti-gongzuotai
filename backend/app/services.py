@@ -11,6 +11,10 @@ DATA = Path(os.environ.get("PUBLISH_DATA_DIR", Path(__file__).resolve().parents[
 DATA.mkdir(parents=True, exist_ok=True)
 engine = create_engine(os.environ.get("PUBLISH_DATABASE_URL", f"sqlite:///{DATA / 'workbench.db'}"))
 
+def workbench_port():
+    return int(os.environ.get("WORKBENCH_PORT", "8000"))
+
+
 PLATFORMS = {
     "douyin": ("抖音", "https://creator.douyin.com/"),
     "wechat": ("微信视频号", "https://channels.weixin.qq.com/"),
@@ -88,6 +92,7 @@ class Task(Base):
     publish_account_id: Mapped[str] = mapped_column(default="")
     platform_work_id: Mapped[str] = mapped_column(default="")
     native_schedule_at: Mapped[str | None]
+    bilibili_declaration: Mapped[str | None]
     cover_id: Mapped[str | None] = mapped_column(ForeignKey("cover_assets.id"))
     secondary_cover_id: Mapped[str | None] = mapped_column(ForeignKey("cover_assets.id"))
     cover_orientation: Mapped[str | None]
@@ -126,7 +131,7 @@ class PlatformSync(Base):
 
 def platform_sync_status(sync: PlatformSync) -> dict:
     if sync.status == QUEUED_SYNC and datetime.now(timezone.utc) >= datetime.fromisoformat(sync.updated_at) + QUEUE_TIMEOUT:
-        return {"status": "failed", "message": "账号窗口没有在等待时间内开始同步，可重新启动。"}
+        return {"status": "launch_failed", "message": "账号窗口没有在等待时间内开始同步，可重新启动。"}
     if sync.status in ACTIVE_SYNC_STATUSES and datetime.now(timezone.utc) >= datetime.fromisoformat(sync.updated_at) + SYNC_TIMEOUT:
         return {"status": "failed", "message": "同步结果未知，请先检查平台页面，再决定是否重试。"}
     if sync.status == "submitting" and datetime.now(timezone.utc) >= datetime.fromisoformat(sync.updated_at) + SUBMIT_TIMEOUT:
@@ -137,7 +142,7 @@ def platform_sync_status(sync: PlatformSync) -> dict:
 def recover_expired_syncs(db: Session) -> None:
     now = datetime.now(timezone.utc)
     for states, timeout, target in (
-        ({QUEUED_SYNC}, QUEUE_TIMEOUT, "failed"),
+        ({QUEUED_SYNC}, QUEUE_TIMEOUT, "launch_failed"),
         (ACTIVE_SYNC_STATUSES, SYNC_TIMEOUT, "failed"),
         ({"submitting"}, SUBMIT_TIMEOUT, "uncertain"),
     ):
@@ -241,6 +246,8 @@ def batch_record(db: Session, batch: Batch) -> dict:
             record["tags"] = task.tags
         if sync is not None:
             record["platform_sync"] = platform_sync_status(sync)
+            if sync.status in {"uncertain", "submitted", "syncing"}:
+                record["platform_sync"]["updated_at"] = sync.updated_at
             if sync.status == "retry_confirm":
                 record["platform_sync"]["attempt_id"] = sync.attempt_id
             if task.platform == "wechat":
@@ -326,7 +333,7 @@ def initialize_publish_modes() -> None:
         for name, default in (("publish_mode", "manual"), ("publish_account_id", ""), ("platform_work_id", "")):
             if name not in columns:
                 connection.exec_driver_sql(f"ALTER TABLE tasks ADD COLUMN {name} VARCHAR NOT NULL DEFAULT '{default}'")
-        for name in ("native_schedule_at", "cover_id", "cover_orientation", "cover_target", "secondary_cover_id"):
+        for name in ("native_schedule_at", "bilibili_declaration", "cover_id", "cover_orientation", "cover_target", "secondary_cover_id"):
             if name not in columns:
                 connection.exec_driver_sql(f"ALTER TABLE tasks ADD COLUMN {name} VARCHAR")
         if "tags" not in columns:

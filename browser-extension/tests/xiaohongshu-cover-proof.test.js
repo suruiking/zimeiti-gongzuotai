@@ -2,7 +2,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import { inspectPlatformVideo, resolveReceiptWorkId } from "../extension/platform-video-publish.js";
+import { inspectPlatformVideo, resolveReceiptWorkId, xiaohongshuSuccessPage } from "../extension/platform-video-publish.js";
+
+test("Xiaohongshu accepts a navigation receipt only from its official success page", async t => {
+  let url = "https://creator.xiaohongshu.com/publish/success?bind_status=not_bind";
+  globalThis.chrome = { tabs: { get: async () => ({ url }) } };
+  t.after(() => { delete globalThis.chrome; });
+  assert.equal(await xiaohongshuSuccessPage(1), true);
+  url = "https://creator.xiaohongshu.com/new/note-manager";
+  assert.equal(await xiaohongshuSuccessPage(1), false);
+  url = "https://creator.xiaohongshu.com.example.com/publish/success";
+  assert.equal(await xiaohongshuSuccessPage(1), false);
+});
 import { inspectDouyinEditor } from "../extension/douyin-publish.js";
 
 test("receipt work IDs require one platform-shaped ID or an official work link", () => {
@@ -11,6 +22,8 @@ test("receipt work IDs require one platform-shaped ID or an official work link",
   const objectId = "a/" + "b".repeat(55);
   assert.equal(resolveReceiptWorkId("xiaohongshu", [{ links: [`https://www.xiaohongshu.com/explore/${note}`] }]), note);
   assert.equal(resolveReceiptWorkId("bilibili", [{ id: bvid, links: [`https://www.bilibili.com/video/${bvid}`] }]), bvid);
+  assert.equal(resolveReceiptWorkId("bilibili", [{ links: [`https://member.bilibili.com/platform/upload-manager/archive-process?bvid=${bvid}`] }]), bvid);
+  assert.equal(resolveReceiptWorkId("bilibili", [{ links: [`https://member.bilibili.com/platform/upload-manager/archive-process?bvid=${bvid}&bvid=BV1111111111`] }]), undefined);
   assert.equal(resolveReceiptWorkId("wechat", [{ id: objectId, links: [] }]), objectId);
   assert.equal(resolveReceiptWorkId("bilibili", [{ id: bvid, links: ["https://www.bilibili.com/video/BV1111111111"] }]), undefined);
   assert.equal(resolveReceiptWorkId("xiaohongshu", [{ links: [`https://www.xiaohongshu.com.example.test/explore/${note}`] }]), undefined);
@@ -32,6 +45,28 @@ for (const [platform, url, inspect] of [
   const result = await check({ platform, attemptId: "attempt", coverId: "cover", filename: "video.mp4", click: true,
     coverProof: { kind: "image", signature: "blob:verified" } });
   assert.equal(result.coverPending, true);
+});
+
+test("WeChat checks each saved cover in its own card before automatic submission", async () => {
+  const image = source => ({ getClientRects: () => [{ width: 100, height: 100 }], closest: () => null,
+    getAttribute: () => "attempt", currentSrc: source });
+  const profile = image("blob:profile"), share = image("blob:share");
+  const root = { querySelectorAll: selector => selector.includes("vertical-cover") ? [profile] :
+    selector.includes("horizon-cover") ? [share] : [] };
+  const check = runInNewContext(`(${inspectPlatformVideo.toString()})`, {
+    location: new URL("https://channels.weixin.qq.com/platform/post/create"),
+    window: { __zolytechVideoUpload: { attempt: "attempt", filename: "video.mp4", root } },
+    document: { querySelector: () => ({ shadowRoot: root }) }, getComputedStyle: () => ({ visibility: "visible" }),
+  });
+  const args = { platform: "wechat", attemptId: "attempt", filename: "video.mp4", coverId: "profile",
+    coverTarget: "wechat_profile", secondaryCoverId: "share", coverProof: { kind: "image", signature: "blob:profile" },
+    secondaryCoverProof: { kind: "image", signature: "blob:share" } };
+  assert.equal((await check(args)).coverPending, undefined);
+  share.currentSrc = "blob:changed";
+  assert.equal((await check(args)).coverPending, true);
+  share.currentSrc = "blob:profile";
+  profile.currentSrc = "blob:share";
+  assert.equal((await check(args)).coverPending, true);
 });
 
 const runner = readFileSync(new URL("../extension/content/runner.js", import.meta.url), "utf8");
@@ -128,6 +163,39 @@ test("Douyin verifies the displayed center crop without accepting a different fr
   assert.equal(await verifyCoverImage(expected, url, async () => observed), false);
   assert.equal(await verifyCoverImage(expected, url, async () => observed, preview), true);
   assert.equal(await verifyCoverImage(expected, url, async () => ({ ...observed, kind: "different" }), preview), false);
+});
+
+test("Xiaohongshu inspects the actual scheduled submit button and time", async () => {
+  const element = (innerText, values = {}) => ({
+    innerText, getClientRects: () => [1], closest: () => null, getAttribute: () => null, ...values,
+  });
+  const scheduled = { date: "2026-12-24", time: "12:35" };
+  const button = element("定时发布", { className: "ce-btn bg-red", click: () => assert.fail("inspection must never submit") });
+  const dateField = element("", { value: "2026-12-24 12:35" });
+  const selectors = {
+    'input[placeholder*="填写标题"]': element("", { value: "title" }),
+    ".tiptap.ProseMirror[contenteditable]": element("description"),
+    "xhs-publish-btn": element("", { shadowRoot: { querySelectorAll: () => [button] } }),
+    ".video-plugin-title-action": element("重新上传"),
+    ".permission-card-select .d-select-description": element("公开可见"),
+    ".post-time-wrapper .d-switch-simulator": element("", { classList: { contains: name => name === "checked" } }),
+    ".post-time-wrapper .d-datepicker-input-filter input": dateField,
+  };
+  const inspect = runInNewContext(`(${inspectPlatformVideo.toString()})`, {
+    window: { __zolytechVideoUpload: { attempt: "test", filename: "video.mp4" } },
+    location: new URL("https://creator.xiaohongshu.com/publish/publish"),
+    document: { body: element(""), querySelector: () => ({ duration: 4, src: "blob:test" }),
+      querySelectorAll: selector => selectors[selector] ? [selectors[selector]] : [] },
+    getComputedStyle: () => ({ visibility: "visible" }), crypto: { randomUUID: () => "editor" },
+  });
+  const task = { platform: "xiaohongshu", filename: "video.mp4", attemptId: "test", title: "title",
+    description: "description", scheduled, click: false };
+  assert.equal((await inspect(task)).editor, "editor");
+  dateField.value = "2026-12-24 12:36";
+  assert.equal((await inspect(task)).editor, undefined);
+  dateField.value = "2026-12-24 12:35";
+  button.innerText = "发布";
+  assert.equal((await inspect(task)).editor, undefined);
 });
 
 test("the official submit inspection stops if the verified cover changes", async () => {
