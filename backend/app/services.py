@@ -39,6 +39,14 @@ class Asset(Base):
     size: Mapped[int]
 
 
+class AssetUpload(Base):
+    """One confirmed upload per client operation. Existing assets need no migration."""
+    __tablename__ = "asset_uploads"
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    asset_id: Mapped[str] = mapped_column(ForeignKey("assets.id"), unique=True)
+    sha256: Mapped[str] = mapped_column(String(64))
+
+
 class Batch(Base):
     __tablename__ = "batches"
     id: Mapped[str] = mapped_column(String(32), primary_key=True)

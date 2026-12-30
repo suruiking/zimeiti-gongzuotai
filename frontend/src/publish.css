@@ -352,6 +352,20 @@
 .publish-review .publish-footer { position: static; }
 .publish-video-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .publish-video-drafts { margin-bottom: 12px; }
+.upload-status, .upload-recovery { overflow-wrap: anywhere; }
+.upload-recovery {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid #edcf9e;
+  border-radius: 10px;
+  background: #fff9ee;
+  color: #774314;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.upload-recovery :is(ul, p) { margin: 0 0 8px; }
+.upload-recovery ul { padding-left: 18px; }
+.upload-recovery .publish-video-actions { align-items: center; }
 .publish-task-cover { margin: 0 0 8px; font-size: 12px; }
 .publish-task-cover img { display: block; width: 96px; height: 72px; object-fit: contain; }
 .publish-video-drafts button { max-width: 100%; overflow-wrap: anywhere; }

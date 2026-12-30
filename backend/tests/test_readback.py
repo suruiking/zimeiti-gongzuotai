@@ -563,6 +563,7 @@ def test_mixed_native_schedule_keeps_manual_tasks_ready_for_the_official_editor(
     schedule = (now + timedelta(hours=4)).replace(minute=0, second=0, microsecond=0)
     with patch.object(m, "engine", engine), patch.object(m, "DATA") as data:
         (data / "asset.mp4").is_file.return_value = True
+        (data / "asset.mp4").stat.return_value.st_size = 10
         with m.Session(engine) as db:
             db.add(m.Asset(id="asset", filename="video.mp4", size=10))
             for platform in ("xiaohongshu", "bilibili"):
@@ -645,6 +646,7 @@ def test_new_batch_blocks_only_fresh_login_problems_in_the_bound_profile():
                 (8000, other_profile): (clock, {"bilibili": "logged_in"}, {"bilibili": "owner"}),
             }):
         (data / "asset.mp4").is_file.return_value = True
+        (data / "asset.mp4").stat.return_value.st_size = 10
         with m.Session(engine) as db:
             db.add(m.Asset(id="asset", filename="video.mp4", size=10))
             db.add(m.PlatformAccount(id=profile, platform="bilibili", external_id="owner", label="登录测试"))

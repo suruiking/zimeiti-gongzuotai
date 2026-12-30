@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -8,7 +9,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -39,7 +40,7 @@ from . import creator_metrics  # Registers account collectors and their tables.
 from . import followers  # Registers follower snapshots.
 from .services import (
     ACTIVE_SYNC_STATUSES, DATA, NATIVE_SCHEDULE_PLATFORMS, PENDING_SYNC_STATUSES, PLATFORMS, QUEUED_SYNC, SYNC_PLATFORMS,
-    Asset, Base, Batch, CoverAsset, DeletedBatch, PlatformSync, PublishSchedule, Task, batch_media_record, batch_record,
+    Asset, AssetUpload, Base, Batch, CoverAsset, DeletedBatch, PlatformSync, PublishSchedule, Task, batch_media_record, batch_record,
     claim_platform_sync, cover_record,
     engine, initialize_publish_modes, initialize_task_accounts, mark_work_deleted, platform_sync_status, queue_platform_sync, recover_expired_syncs, submit, task_cover_record, workbench_port,
 )
@@ -225,34 +226,117 @@ def platforms():
     ]
 
 
+def video_intact(db: Session, asset: Asset | None, *, check_content: bool = True) -> bool:
+    if asset is None:
+        return False
+    path = DATA / f"{asset.id}.mp4"
+    try:
+        if not path.is_file() or path.stat().st_size != asset.size:
+            return False
+        if check_content:
+            receipt = db.scalar(select(AssetUpload).where(AssetUpload.asset_id == asset.id))
+            if receipt:
+                digest = hashlib.sha256()
+                with path.open("rb") as source:
+                    while chunk := source.read(1024 * 1024):
+                        digest.update(chunk)
+                return digest.hexdigest() == receipt.sha256
+        return True  # Older assets have no receipt.
+    except OSError:
+        return False
+
+
+def upload_receipt(db: Session, request_id: str):
+    receipt = db.get(AssetUpload, request_id)
+    if receipt is None:
+        return None
+    asset = db.get(Asset, receipt.asset_id)
+    if not video_intact(db, asset):
+        raise HTTPException(409, "已上传的视频文件丢失或内容已改变，请核对后重新选择视频")
+    return {"id": asset.id, "filename": asset.filename, "size": asset.size, "sha256": receipt.sha256}
+
+
+@app.get("/api/assets/by-request/{request_id}")
+def get_upload_receipt(request_id: UUID):
+    with Session(engine) as db:
+        result = upload_receipt(db, str(request_id))
+        if result is None:
+            raise HTTPException(404, "尚未找到本次上传的回执")
+        return result
+
+
+def discard_upload(path: Path, created: os.stat_result | None):
+    if created is None:
+        return
+    try:
+        if os.path.samestat(created, path.stat(follow_symlinks=False)):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def read_video(video: UploadFile, output=None):
+    size = 0
+    digest = hashlib.sha256()
+    while chunk := video.file.read(1024 * 1024):
+        if not size and (len(chunk) < 12 or chunk[4:8] != b"ftyp"):
+            raise HTTPException(400, "文件无法识别为 MP4 视频")
+        size += len(chunk)
+        if size > MAX_VIDEO:
+            raise HTTPException(413, "本地试跑支持 250 MB 以内的视频")
+        if output is not None:
+            output.write(chunk)
+        digest.update(chunk)
+    if not size:
+        raise HTTPException(400, "文件无法识别为 MP4 视频")
+    return size, digest.hexdigest()
+
+
+def match_upload(previous, filename, size, digest):
+    if (previous["filename"], previous["size"], previous["sha256"]) != (filename, size, digest):
+        raise HTTPException(409, "本次上传编号已对应其他视频，请重新选择文件")
+    return {k: previous[k] for k in ("id", "filename", "size")}
+
+
 @app.post("/api/assets", status_code=201)
-def upload_asset(video: UploadFile):
+def upload_asset(video: UploadFile,
+                 request_id: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None):
     filename = Path((video.filename or "").replace("\\", "/")).name
     if not filename.lower().endswith(".mp4"):
         raise HTTPException(400, "请选择 MP4 视频")
     if video.size is not None and video.size > MAX_VIDEO:
         raise HTTPException(413, "本地试跑支持 250 MB 以内的视频")
+    key = str(request_id or uuid4())
+    if request_id:
+        with Session(engine) as db:
+            previous = upload_receipt(db, key)
+        if previous:
+            return match_upload(previous, filename, *read_video(video))
     asset_id = uuid4().hex
     path = DATA / f"{asset_id}.mp4"
-    size = 0
+    created = None
+    committed = False
     try:
         with path.open("xb") as output:
-            header = video.file.read(12)
-            if len(header) < 12 or header[4:8] != b"ftyp":
-                raise HTTPException(400, "文件无法识别为 MP4 视频")
-            output.write(header)
-            size += len(header)
-            while chunk := video.file.read(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_VIDEO:
-                    raise HTTPException(413, "本地试跑支持 250 MB 以内的视频")
-                output.write(chunk)
+            created = os.fstat(output.fileno())
+            size, digest = read_video(video, output)
         with Session(engine) as db:
             db.add(Asset(id=asset_id, filename=filename, size=size))
-            db.commit()
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
+            try:
+                db.flush()
+                db.add(AssetUpload(request_id=key, asset_id=asset_id, sha256=digest))
+                db.commit()
+                committed = True
+            except IntegrityError:
+                # Concurrent retries race on the unique key. Only the winner owns a file.
+                db.rollback()
+                previous = upload_receipt(db, key) if request_id else None
+                if previous is None:
+                    raise
+                return match_upload(previous, filename, size, digest)
+    finally:
+        if not committed:
+            discard_upload(path, created)
     return {"id": asset_id, "filename": filename, "size": size}
 
 
@@ -263,7 +347,7 @@ def get_asset(asset_id: str):
         if asset is None:
             raise HTTPException(404, "找不到素材")
         path = DATA / f"{asset.id}.mp4"
-        if not path.is_file():
+        if not video_intact(db, asset, check_content=False):
             raise HTTPException(404, "素材文件已不可用")
         return FileResponse(path, media_type="video/mp4")
 
@@ -283,16 +367,19 @@ def upload_cover(image: UploadFile):
         raise HTTPException(422, "请选择有效的 JPG 或 PNG 封面")
     asset = CoverAsset(id=uuid4().hex, filename=filename, size=len(data), media_type=media_type)
     path = asset.path
+    record = cover_record(asset)
+    created = None
     try:
         with path.open("xb") as output:
+            created = os.fstat(output.fileno())
             output.write(data)
         with Session(engine) as db:
             db.add(asset)
             db.commit()
-            return cover_record(asset)
-    except Exception:
-        path.unlink(missing_ok=True)
-        raise
+            created = None
+    finally:
+        discard_upload(path, created)
+    return record
 
 
 @app.get("/api/covers/{cover_id}")
@@ -397,7 +484,7 @@ def publishing_checks(db: Session, body: PublishContent, queue_sync: bool):
     checks, entries = [], []
     seen = set()
     identity_conflicts = duplicate_account_identities(db)
-    has_video = db.get(Asset, body.asset_id) is not None and (DATA / f"{body.asset_id}.mp4").is_file()
+    has_video = not queue_sync or video_intact(db, db.get(Asset, body.asset_id))
     cover = db.get(CoverAsset, body.cover_id) if body.cover_id else None
     past_schedule = body.scheduled_at is not None and body.scheduled_at <= datetime.now(timezone.utc)
     for entry in body.entries:
@@ -418,7 +505,7 @@ def publishing_checks(db: Session, body: PublishContent, queue_sync: bool):
         if queue_sync and entry.platform not in SYNC_PLATFORMS:
             issues.append("此平台暂不支持同步")
         if queue_sync and not has_video:
-            issues.append("找不到视频文件，请重新上传")
+            issues.append("视频文件丢失或内容已改变，请检查后重新上传")
         if body.cover_id and (not cover or not cover.path.is_file()):
             issues.append("找不到封面图片，请重新上传封面")
         if entry.platform not in AUTO_PUBLISH_PLATFORMS:
@@ -981,8 +1068,8 @@ def start_sync(
             bound_automatic_task(db, task_id, profile_key)
         batch = db.get(Batch, task.batch_id)
         asset = db.get(Asset, batch.asset_id)
-        if not (DATA / f"{asset.id}.mp4").is_file():
-            raise HTTPException(404, "找不到任务的视频素材")
+        if not video_intact(db, asset):
+            raise HTTPException(404, "任务的视频文件丢失或内容已改变")
         media = batch_media_record(db, batch.id)
         if task.tags is not None:
             if task.tags or media.get("cover"):

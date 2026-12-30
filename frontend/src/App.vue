@@ -1,5 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  draftSaved, forgetUploads, markUploaded, prepareUploads, rememberUpload, restoreUploads, sendVideo,
+  UploadRejected, type UploadItem,
+} from './videoUploads'
 import AiSettings from './AiSettings.vue'
 import CustomerService from './CustomerService.vue'
 import DouyinInbox from './DouyinInbox.vue'
@@ -294,6 +298,11 @@ function openCustomerOrigin(origin: CustomerOrigin) {
 const tab = ref('common')
 const pending = ref('')
 const uploadError = ref('')
+const uploadProgress = ref('')
+const failedUploads = ref<UploadItem[]>(restoreUploads())
+const volatileUploads = ref(false)
+const onlyReceipts = computed(() => failedUploads.value.every(item => !item.file))
+const draftStorageError = ref(false)
 const error = ref('')
 const reviewError = ref('')
 const feedback = ref('')
@@ -800,7 +809,13 @@ async function fetchWorkData(quiet: boolean) {
 }
 
 function saveDraft() {
-  localStorage.setItem('publish-draft', JSON.stringify({ ...draft, otherVideos: videoDrafts.value }))
+  try {
+    localStorage.setItem('publish-draft', JSON.stringify({ ...draft, otherVideos: videoDrafts.value }))
+    draftSaved()
+    draftStorageError.value = false
+  } catch {
+    draftStorageError.value = true
+  }
 }
 
 async function api<T>(route: string, init?: RequestInit): Promise<T> {
@@ -1287,35 +1302,73 @@ async function load() {
   }
 }
 
-async function uploadVideos(files: File[], replace = false) {
-  if (!files.length || pending.value) return
+function uploadVideos(files: File[], replace = false) {
+  const replaceId = replace ? draft.asset?.id : undefined
+  return runUploads(prepareUploads(files, failedUploads.value, replaceId))
+}
+
+function clearFailures() {
+  forgetUploads(failedUploads.value)
+  failedUploads.value = []
+}
+
+async function runUploads(items: UploadItem[]) {
+  if (!items.length || pending.value || capturingCover.value) return
+  const keys = new Set(items.map(item => item.key))
+  failedUploads.value = failedUploads.value.filter(item => !keys.has(item.key))
   uploadError.value = ''
   const problems: string[] = []
   pending.value = 'upload'
   try {
-    for (const file of files) {
-      if (!file.name.toLowerCase().endsWith('.mp4') || !file.size || file.size > 250 * 1024 * 1024) {
-        problems.push(`${file.name}：请选择 250 MB 以内的有效 MP4 视频`)
+    for (const [index, item] of items.entries()) {
+      const { name, size, replaceId } = item
+      uploadProgress.value = `正在处理 ${index + 1}/${items.length} · ${name}`
+      if (!name.toLowerCase().endsWith('.mp4') || !size || size > 250 * 1024 * 1024) {
+        problems.push(`${name}：请选择 250 MB 以内的有效 MP4 视频`)
+        forgetUploads([item])
         continue
       }
+      volatileUploads.value = !rememberUpload(item)
+      let asset: Asset
       try {
-        const form = new FormData()
-        form.append('video', file)
-        const asset = await api<Asset>('/assets', { method: 'POST', body: form })
-        if (!draft.asset || replace) {
-          draft.asset = asset
-          replace = false
-        } else {
-          videoDrafts.value.push({
-            ...emptyDraft(), asset, selected: [...draft.selected], timing: draft.timing, publishAt: draft.publishAt,
-          })
-        }
-        saveDraft()
+        asset = await sendVideo(item)
       } catch (error) {
-        problems.push(`${file.name}：${(error as Error).message}`)
+        if (error instanceof UploadRejected) {
+          problems.push(`${name}：${error.message}`)
+          forgetUploads([item])
+        } else {
+          const problem = error instanceof TypeError || error instanceof DOMException
+            ? '连接中断或超时，重试时将先核对回执' : (error as Error).message
+          failedUploads.value.push({ ...item, problem })
+        }
+        continue
       }
+      markUploaded(item.key)
+      if (stagedVideos.value.some(video => video.asset?.id === asset.id)) {
+        saveDraft()
+        continue
+      }
+      if (!draft.asset || draft.asset.id === replaceId) {
+        draft.asset = asset
+        if (replaceId) {
+          coverSource.value = undefined
+          coverError.value = ''
+          coverVideoShape.value = undefined
+          submission.value = undefined
+          automaticAccounts.value = []
+          requestId.value = ''
+          feedback.value = '已更换视频，请核对原有封面、文案和发布账号。'
+        }
+      } else {
+        videoDrafts.value.push({
+          ...emptyDraft(), asset, selected: [...draft.selected], timing: draft.timing, publishAt: draft.publishAt,
+        })
+        if (replaceId) feedback.value = '原稿已切换，已将重试成功的视频另存为新草稿。'
+      }
+      saveDraft()
     }
   } finally {
+    uploadProgress.value = ''
     uploadError.value = problems.join('；')
     pending.value = ''
   }
@@ -2226,8 +2279,27 @@ onUnmounted(() => {
           <span class="publish-upload-mark" aria-hidden="true">↑</span>
           <span><strong>{{ pending === 'upload' ? '正在上传视频…' : '选择或拖入视频' }}</strong><small>可多选 MP4，每个最大 250 MB</small></span>
         </button>
-        <p v-if="draft.asset && pending === 'upload'" class="publish-help" role="status">正在上传新视频…</p>
-        <p v-if="uploadError" class="field-error" role="alert">{{ uploadError }}</p>
+        <p v-if="uploadProgress" class="publish-help upload-status" role="status">{{ uploadProgress }}</p>
+        <p v-if="uploadError" class="field-error upload-status" role="alert">{{ uploadError }}</p>
+        <div v-if="failedUploads.length" class="upload-recovery">
+          <ul role="alert">
+            <li v-for="item in failedUploads" :key="item.key">{{ item.name }} · {{ item.problem }}
+              <span v-if="item.replaceId && item.replaceId !== draft.asset?.id">（已切换原稿，重试成功将另存为新草稿）</span>
+            </li>
+          </ul>
+          <p v-if="volatileUploads">浏览器未能保存恢复记录，请在刷新前处理失败项。</p>
+          <div class="publish-video-actions">
+            <button class="publish-button" type="button" :disabled="!!pending || capturingCover"
+              @click="runUploads(failedUploads)">
+              {{ onlyReceipts ? `查找上次上传的 ${failedUploads.length} 条视频` : `仅重试失败的 ${failedUploads.length} 条` }}
+            </button>
+            <button class="text-button" type="button" :disabled="!!pending" @click="clearFailures">清除失败列表</button>
+          </div>
+        </div>
+        <div v-if="draftStorageError" class="upload-recovery" role="alert">
+          <p>草稿暂未保存在浏览器，已上传的视频无需重传。请保留本页，检查浏览器存储空间。</p>
+          <button class="publish-button" type="button" :disabled="!!pending" @click="saveDraft">重新保存草稿</button>
+        </div>
 
         <div class="publish-cover-picker">
           <h3>视频封面</h3>
